@@ -37,7 +37,7 @@ Other games may work too. Most haven't been tried yet, so [please test yours and
 ## Installing
 
 1. Download `sw2xbox.nro` from the [latest release](https://github.com/Rodpad/SW2XBOX/releases/latest).
-2. Copy it to `/switch/` on the SD card.
+2. Copy it to `/switch/sw2xbox/` on the SD card.
 3. Copy your games to `/roms/xbox/` on the SD card. Folders inside it are searched too, and you can choose
    a different folder in **Settings > Library > ROM folder**.
 4. Open **SW2XBOX** from the homebrew menu, pick a game and press A.
