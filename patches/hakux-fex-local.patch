@@ -1,0 +1,75 @@
+diff -ru a/External/rpmalloc/rpmalloc/rpmalloc.c b/External/rpmalloc/rpmalloc/rpmalloc.c
+--- a/External/rpmalloc/rpmalloc/rpmalloc.c	2026-12-20 23:56:13
++++ b/External/rpmalloc/rpmalloc/rpmalloc.c	2026-12-20 23:56:13
+@@ -798,7 +798,9 @@
+ 	    VirtualAlloc(0, map_size, (os_huge_pages ? MEM_LARGE_PAGES : 0) | MEM_RESERVE | do_commit | MEM_TOP_DOWN, PAGE_READWRITE);
+ 	os_set_page_name(ptr, map_size);
+ #else
+-	int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_UNINITIALIZED;
++	/* The allocator reserves 256 MiB aligned spans. On this low-RAM
++     * Linux target commit pages on demand, as Android's overcommit does. */
++	int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_UNINITIALIZED | MAP_NORESERVE;
+ #if defined(__APPLE__) && !TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+ 	int fd = (int)VM_MAKE_TAG(240U);
+ 	if (os_huge_pages)
+@@ -1986,7 +1988,9 @@
+ extern RPMALLOC_ALLOCATOR void*
+ rpaligned_alloc(size_t alignment, size_t size) {
+ 	heap_t* heap = get_thread_heap();
+-	return heap_allocate_block_aligned(heap, alignment, size, 0);
++	void* p = heap_allocate_block_aligned(heap, alignment, size, 0);
++	if (!p) { fprintf(stderr, "hakuX: allocator failed: alignment=%zu size=%zu errno=%d\n", alignment, size, errno); abort(); }
++	return p;
+ }
+ 
+ extern RPMALLOC_ALLOCATOR void*
+diff -ru a/Source/Common/HostFeatures.cpp b/Source/Common/HostFeatures.cpp
+--- a/Source/Common/HostFeatures.cpp	2026-12-20 23:56:13
++++ b/Source/Common/HostFeatures.cpp	2026-12-20 23:56:13
+@@ -1,5 +1,9 @@
+ // SPDX-License-Identifier: MIT
+ #include "Common/CPUInfo.h"
++#ifdef HAKUX_TRIMUI
++#include <sys/auxv.h>
++#include <asm/hwcap.h>
++#endif
+ #include "Common/HostFeatures.h"
+ #ifndef _WIN32
+ #include "Common/Linux/LinuxVersion.h"
+@@ -83,6 +87,25 @@
+ class CPUFeaturesFromID final : public FEX::CPUFeatures {
+ public:
+   CPUFeaturesFromID() {
++#ifdef HAKUX_TRIMUI
++    /* The stock 4.9 kernel cannot emulate userspace CPU ID-register MRS.
++     * Use Linux's advertised capabilities on this Cortex-A53 target. */
++    const unsigned long hw = getauxval(AT_HWCAP);
++    if (!(hw & HWCAP_CPUID)) {
++      uint64_t isar = 0;
++      if (hw & HWCAP_AES) isar |= 1ull << 4;
++      if (hw & HWCAP_PMULL) isar = (isar & ~(15ull << 4)) | (2ull << 4);
++      if (hw & HWCAP_SHA1) isar |= 1ull << 8;
++      if (hw & HWCAP_SHA2) isar |= 1ull << 12;
++      if (hw & HWCAP_CRC32) isar |= 1ull << 16;
++      ISAR0.SetReg(isar);
++      PFR0.SetReg(0x2222); /* A53: baseline FP/ASIMD, no FP16 or SVE. */
++      MIDR.SetReg(0x410fd034); /* Smart Pro's Cortex-A53 r0p4. */
++      DCZID.SetReg(Get_DCZID_EL0());
++      FillFeatureFlags();
++      return;
++    }
++#endif
+     ISAR0.SetReg(Get_ISAR0_EL1());
+     PFR0.SetReg(Get_PFR0_EL1());
+     PFR1.SetReg(Get_PFR1_EL1());
+@@ -624,6 +647,10 @@
+   // We need to get the CPU's cache line size
+   // We expect sane targets that have correct cacheline sizes across clusters
+   __asm volatile("mrs %[ctr], ctr_el0" : [ctr] "=r"(CTR));
++#ifdef HAKUX_TRIMUI
++  if (!(getauxval(AT_HWCAP) & HWCAP_CPUID)) MIDR = 0x410fd034;
++  else
++#endif
+   __asm volatile("mrs %[midr], midr_el1" : [midr] "=r"(MIDR));
+ #endif
+ 

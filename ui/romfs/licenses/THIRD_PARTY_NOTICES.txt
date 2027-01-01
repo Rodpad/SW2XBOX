@@ -1,0 +1,38 @@
+SW2XBOX - third-party notices
+
+SW2XBOX is free software under the GNU General Public License v3 or later. It includes the
+components below, each under its own licence (the other files in this folder). Full source:
+https://github.com/Rodpad/SW2XBOX
+
+  - hakuX: the Xbox emulator core (GPL-3.0-or-later; parts from xemu LGPL-2.0-or-later and others: hakuX.txt)
+  - FEX: the x86 to ARM64 translator (MIT)
+    with {fmt} (MIT), xxHash (BSD-2-Clause), unordered_dense (MIT), range-v3 (Boost and others),
+    rpmalloc (public domain or MIT), Cephes (see text), Berkeley SoftFloat 3e (BSD-3-Clause)
+  - nv2a_vsh_cpu: vertex programs on the CPU (public domain)
+  - glslang: shader compiler (BSD-3-Clause and others: see text)
+  - volk: Vulkan loader (MIT)
+  - VulkanMemoryAllocator (MIT), SPIRV-Reflect (Apache-2.0), Snapdragon GSR (BSD-3-Clause), adpcm-xq (BSD-3-Clause)
+  - OunceVK (Mesa NVK): Vulkan graphics driver (MIT)
+  - SW2UI and SW2PS2: the interface (GPL-3.0-or-later)
+  - CRT, scaling, NTSC signal and frame generation shaders: SW2PS2's (each file names its authors and licence)
+  - SMAA: anti-aliasing (MIT)
+  - TV borders: community overlays by Duimon (CC BY-NC-ND 4.0, unchanged)
+  - kaiHEN: JIT and system services on the Switch 2 (ISC)
+  - libounce / libnx: Switch 2 system library (ISC)
+  - FreeType: font rendering (FreeType Licence)
+  - HarfBuzz: text shaping (Old MIT)
+  - libpng: PNG images (libpng licence)
+  - zlib, bzip2: compression
+  - curl: downloading box art and updates (curl licence)
+  - Mbed TLS: HTTPS for curl (Apache-2.0)
+  - stb_image, stb_image_write: box art (MIT or public domain)
+  - Mozilla CA certificates: checking HTTPS servers (MPL-2.0)
+  - Unicode CLDR: the regions' date formats (Unicode licence)
+  - GCC runtime (libstdc++, libgcc) and newlib: C / C++ runtime (GPL-3.0 with the GCC Runtime
+    Library Exception; newlib: BSD-style)
+  - Fonts: Oxanium, Noto Sans JP, Source Code Pro, Michroma, Goldman, Bruno Ace, Audiowide, Orbitron,
+    Aldrich, Electrolize, Jura, Sansation, Chakra Petch (OFL-1.1), Roboto (Apache-2.0)
+
+Not included: the Xbox's own software or any game. Box art and game descriptions come from
+ScreenScraper (screenscraper.fr), downloaded on the console when asked.
+

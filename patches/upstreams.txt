@@ -1,0 +1,8 @@
+fex https://github.com/rfandango/FEX.git 52018bf46a8279b22bce738548ab3f40db467064
+# hakuX: the emulator whose native core the headless app builds (patches/hakux-horizon.patch).
+hakux https://github.com/rfandango/hakuX.git e11ee60b90742a368a08f7f5339af10048a63a04
+# The HLE renderer's dependencies (hakuX android/README.md's NC_DEPS table; nv2a_vsh_cpu at
+# xemu's pin: hakuX's 561fe80 is in no public repository).
+volk https://github.com/zeux/volk.git 0b17a763ba5643e32da1b2152f8140461b3b7345
+glslang https://github.com/KhronosGroup/glslang.git b5782e52ee2f7b3e40bb9c80d15b47016e008bc9
+nv2a_vsh_cpu https://github.com/xemu-project/nv2a_vsh_cpu.git 89315e8eff62605d2a96fe14429ebeac1dacaa8c

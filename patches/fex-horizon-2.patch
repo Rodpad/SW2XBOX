@@ -1,0 +1,1334 @@
+diff --git a/CodeEmitter/CodeEmitter/Emitter.h b/CodeEmitter/CodeEmitter/Emitter.h
+index 4d84fd2..7f445e3 100644
+--- a/CodeEmitter/CodeEmitter/Emitter.h
++++ b/CodeEmitter/CodeEmitter/Emitter.h
+@@ -363,6 +363,7 @@ enum class SystemRegister : uint32_t {
+   FPCR = GenSystemReg<0b11, 0b011, 0b0100, 0b0100, 0b000>,
+   TPIDRRO_EL0 = GenSystemReg<0b11, 0b011, 0b1101, 0b0000, 0b011>,
+   CNTFRQ_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b000>,
++  CNTPCT_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b001>,
+   CNTVCT_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b010>,
+   CNTVCTSS_EL0 = GenSystemReg<0b11, 0b011, 0b1110, 0b0000, 0b110>,
+ };
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index ff56ec1..50b07eb 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -502,7 +502,7 @@ public:
+   T* GuestToHost(uint64_t GuestAddr) const {
+     if (GuestPageTable) {
+       const uint32_t A = static_cast<uint32_t>(GuestAddr);
+-      return reinterpret_cast<T*>((GuestPageTable[A >> 12] & ~(1ull << 63)) + A);
++      return reinterpret_cast<T*>((GuestPageTable[A >> 12] & ~(3ull << 62)) + A);  // (bit 62: a watched page, vm.h)
+     }
+     return reinterpret_cast<T*>(GuestMemoryBase ? GuestMemoryBase + static_cast<uint32_t>(GuestAddr) : GuestAddr);
+   }
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index c500c3c..ffc9694 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++#include <cstdlib>
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+ #include "Interface/Context/Context.h"
+@@ -274,6 +275,15 @@ namespace x32 {
+ 
+   constexpr unsigned RAPairs = 10;
+ 
++  // SW2XBOX: SW2XBOX_PT_CSE (page-table mode): r22/r23 hold the loads' page-table lookup kept
++  // within a block (JITClass.h REG_PTC_TAG/ENT), so they leave the allocator: the pairs are
++  // the first 8 (r20:r21, r12:r13, r14:r15, r16:r17), then r29.
++  constexpr std::array<ARMEmitter::Register, 9> RA_PTCSE = {
++    ARMEmitter::Reg::r20, ARMEmitter::Reg::r21, ARMEmitter::Reg::r12, ARMEmitter::Reg::r13, ARMEmitter::Reg::r14,
++    ARMEmitter::Reg::r15, ARMEmitter::Reg::r16, ARMEmitter::Reg::r17, ARMEmitter::Reg::r29,
++  };
++  constexpr unsigned RAPairs_PTCSE = 8;
++
+   // All are caller saved
+   constexpr std::array<ARMEmitter::VRegister, 8> SRAFPR = {
+     ARMEmitter::VReg::v16, ARMEmitter::VReg::v17, ARMEmitter::VReg::v18, ARMEmitter::VReg::v19,
+@@ -410,6 +420,12 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
+         static_assert(x32::RA[x32::RA.size() - 3] == ARMEmitter::Reg::r30);
+         static_assert(x32::RAPairs <= x32::RA.size() - 3);
+         GeneralRegisters = GeneralRegisters.first(x32::RA.size() - 3);
++        const char* E = getenv("SW2XBOX_PT_CSE");
++        if (E && E[0] == '1') {   // SW2XBOX r206: off unless =1 (7% slower in HL2: bigger code)
++          PTCSE = true;
++          GeneralRegisters = x32::RA_PTCSE;
++          PairRegisters = x32::RAPairs_PTCSE;
++        }
+       }
+     }
+ #endif
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index 787a296..71683f9 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -134,6 +134,9 @@ protected:
+   std::span<const ARMEmitter::VRegister> StaticFPRegisters {};
+   std::span<const ARMEmitter::VRegister> GeneralFPRegisters {};
+   uint32_t PairRegisters = 0;
++  // SW2XBOX: SW2XBOX_PT_CSE (off unless =1 since r206; 32-bit guest, page-table mode): the loads' lookup is
++  // kept in r22 (page index) / r23 (its table entry) within a block (JITClass.h)
++  bool PTCSE = false;
+ 
+   bool SupportCodeRelocations;
+ 
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index f79c158..b6e602a 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -832,6 +832,7 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
+       }
+ 
+       if (LookupCache.AddBlockExecutableRange(Entrypoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE, WriteLock)) {
++        CTX.SyscallHandler->MarkGuestCodeBytes(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+         CTX.SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
+     }
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 8ea4aff..aa1baca 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -9,6 +9,7 @@ $end_info$
+ */
+ 
+ #include <cstdint>
++#include <cstdlib>
+ #ifdef ZYDIS_DISASSEMBLER
+ #include <Zydis/Zydis.h>
+ #endif
+@@ -506,6 +507,9 @@ void ContextImpl::OnCodeBufferAllocated(const fextl::shared_ptr<CPU::CodeBuffer>
+ }
+ 
+ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer) {
++#ifdef __SWITCH__
++  LogMan::Msg::IFmt("SW2XBOX: clearing the code cache (new buffer {})", NewCodeBuffer);
++#endif
+   FEXCORE_PROFILE_INSTANT("ClearCodeCache");
+   // haku: every block is translated again after this (a burst of compiles).
+   LogMan::Msg::IFmt("haku: code cache cleared{}", NewCodeBuffer ? " (new code buffer)" : "");
+@@ -665,7 +669,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+           Thread->OpDispatcher->HookCheck(InstAddress, GuestRIP);
+         }
+ 
+-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
++        // SW2XBOX: SW2XBOX_BLOCKPROF=1 marks every instruction (the JIT's profile counts them and takes
++        // each IR block's guest address from its first one; the mark emits no code)
++        static const bool SW2Prof = [] {
++          const char* E = getenv("SW2XBOX_BLOCKPROF");
++          return E && E[0] == '1';
++        }();
++        if (ExtendedDebugInfo || SW2Prof || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+@@ -821,7 +831,24 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+   };
+ }
+ 
++#ifdef __SWITCH__
++extern "C" volatile int g_sw2_compile_log;   // SW2XBOX bring-up: each compile said (set by the embedder)
++volatile int g_sw2_compile_log;
++extern "C" volatile uint64_t g_sw2_compiles;  // SW2XBOX: blocks compiled (the stats overlay)
++volatile uint64_t g_sw2_compiles;
++extern "C" uint64_t (*g_sw2_rip_check)(FEXCore::Core::InternalThreadState* Thread, uint64_t Rip);
++uint64_t (*g_sw2_rip_check)(FEXCore::Core::InternalThreadState* Thread, uint64_t Rip);
++#endif
+ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, uint64_t MaxInst) {
++#ifdef __SWITCH__
++  g_sw2_compiles++;
++  if (g_sw2_compile_log) {
++    LogMan::Msg::IFmt("sw2: compile {:#x} ...", GuestRIP);
++  }
++  if (g_sw2_rip_check) {
++    GuestRIP = g_sw2_rip_check(Thread, GuestRIP);  // a jump to unmapped guest code: compiled as the embedder's stop instead
++  }
++#endif
+   if (SourcecodeResolver && Config.GDBSymbols()) {
+     auto MappedSection = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+     if (MappedSection) {
+@@ -893,6 +920,13 @@ ContextImpl::CompileCodeResult ContextImpl::CompileCode(FEXCore::Core::InternalT
+   };
+ }
+ 
++#ifdef __SWITCH__   /* SW2XBOX: Horizon lets apps read only the physical counter */
++#define SW2_CNT "cntpct_el0"
++#else
++#define SW2_CNT "cntvct_el0"
++#endif
++extern "C" uint64_t g_sw2_jit_ticks, g_sw2_jit_blocks, g_sw2_jit_found;
++uint64_t g_sw2_jit_ticks, g_sw2_jit_blocks, g_sw2_jit_found;   // found: already translated (a lookup-cache miss only)
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+@@ -906,6 +940,18 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   }
+ 
+   auto Thread = Frame->Thread;
++  struct SW2JitTime {   // SW2XBOX: the time spent compiling (the overlay's log)
++    uint64_t T0;
++    SW2JitTime() {
++      __asm__ volatile("mrs %0, " SW2_CNT : "=r"(T0));
++    }
++    ~SW2JitTime() {
++      uint64_t T1;
++      __asm__ volatile("mrs %0, " SW2_CNT : "=r"(T1));
++      __atomic_fetch_add(&g_sw2_jit_ticks, T1 - T0, __ATOMIC_RELAXED);
++      __atomic_fetch_add(&g_sw2_jit_blocks, 1, __ATOMIC_RELAXED);
++    }
++  } SW2JitTime_;
+   FEXCORE_PROFILE_SCOPED("CompileBlock");
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedJITTime);
+ 
+@@ -917,6 +963,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   // Is the code in the cache?
+   // The backends only check L1 and L2, not L3
+   if (auto HostCode = Thread->LookupCache->FindBlock(Thread, GuestRIP)) {
++    __atomic_fetch_add(&g_sw2_jit_found, 1, __ATOMIC_RELAXED);
+     return HostCode;
+   }
+ 
+@@ -932,6 +979,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
+         for (auto& CodePage : Hit->GuestPages) {
++          SyscallHandler->MarkGuestCodeBytes(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+           if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+             SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+           }
+@@ -965,6 +1013,11 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedJITCount, 1);
+ 
+   auto [CompiledCode, DebugData, StartAddr, Length, NeedsAddGuestCodeRanges] = CompileCode(Thread, GuestRIP, MaxInst);
++#ifdef __SWITCH__
++  if (g_sw2_compile_log) {
++    LogMan::Msg::IFmt("sw2: compiled {:#x}: {} bytes", GuestRIP, Length);
++  }
++#endif
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+     return 0;
+@@ -1027,6 +1080,9 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
++    for (const auto& Block : BlockInfo->Blocks) {   // SW2XBOX: the bytes, before the pages are watched
++      SyscallHandler->MarkGuestCodeBytes(Thread, Block.Entry, Block.Size);
++    }
+     for (auto CodePage : BlockInfo->CodePages) {
+       if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+@@ -1090,6 +1146,9 @@ uintptr_t ContextImpl::CompileSingleStep(FEXCore::Core::CpuStateFrame* Frame, ui
+   return (uintptr_t)CodePtr;
+ }
+ 
++extern "C" {
++uint64_t sw2_translations_dropped;
++}
+ void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
+   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
+ 
+@@ -1121,7 +1180,12 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
+   }
+ }
+ 
++// SW2XBOX: NC_SMC=verify: a code check that found changed bytes (the embedder logs it)
++extern "C" __attribute__((weak)) void sw2_smc_mismatch(uint64_t Entry, uint64_t Rip);
+ void ContextImpl::ThreadRemoveCodeEntryFromJit(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP) {
++  if (sw2_smc_mismatch) {
++    sw2_smc_mismatch(GuestRIP, Frame->State.rip);
++  }
+   static_cast<ContextImpl*>(Frame->Thread->CTX)->SyscallHandler->InvalidateGuestCodeRange(Frame->Thread, GuestRIP, 1);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 431355e..eaa29cf 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -130,6 +130,13 @@ uint8_t Decoder::ReadByte() {
+ std::optional<uint8_t> Decoder::PeekByte(uint8_t Offset) {
+   uint64_t ByteAddress = reinterpret_cast<uint64_t>(InstStream.InstStream + InstructionSize + Offset);
+   if (CheckRangeExecutable(ByteAddress, 1)) {
++#ifdef __SWITCH__
++    // SW2XBOX: in page-table mode each byte goes through its own page: an instruction that
++    // straddles two guest pages need not be host-contiguous (Halo's D3D at 00189fff).
++    if (CTX->GuestPageTable) {
++      return *CTX->GuestToHost<const uint8_t>(ByteAddress);
++    }
++#endif
+     return InstStream.AdjustedInstStream[InstructionSize + Offset];
+   } else {
+     return std::nullopt;
+@@ -144,6 +151,13 @@ std::pair<uint64_t, bool> Decoder::ReadData(uint8_t Size) {
+   LastFieldReadOffset = (uint8_t)InstructionSize;
+   LastFieldReadSize = Size;
+   if (CheckRangeExecutable(Address, Size)) {
++#ifdef __SWITCH__
++    if (CTX->GuestPageTable) {  // SW2XBOX: per byte, see PeekByte
++      for (uint8_t i = 0; i < Size; i++) {
++        Res |= static_cast<uint64_t>(*CTX->GuestToHost<const uint8_t>(Address + i)) << (8 * i);
++      }
++    } else
++#endif
+     std::memcpy(&Res, &InstStream.AdjustedInstStream[InstructionSize], Size);
+   } else {
+     HitNonExecutableRange = true;
+diff --git a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+index b65bf80..80be6d1 100644
+--- a/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/ALUOps.cpp
+@@ -90,6 +90,14 @@ DEF_OP(InlineEntrypointOffset) {
+ 
+ DEF_OP(CycleCounter) {
+   auto Op = IROp->C<IR::IROp_CycleCounter>();
++#ifdef __SWITCH__
++  // SW2XBOX: Horizon lets apps read only the physical counter (CNTVCT traps).
++  if (Op->SelfSynchronizingLoads) {
++    isb();
++  }
++  mrs(GetReg(Node), ARMEmitter::SystemRegister::CNTPCT_EL0);
++  return;
++#endif
+   if (CTX->HostFeatures.SupportsECV && Op->SelfSynchronizingLoads) {
+     // CNTVCTSS_EL0 is "self-synchronizing", which means loads can't speculate past this instruction.
+     // Stores still aren't synchronized although.
+diff --git a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+index fcfcbd3..21d10e6 100644
+--- a/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/AtomicOps.cpp
+@@ -20,6 +20,10 @@ DEF_OP(CASPair) {
+   auto Expected1 = GetReg(Op->ExpectedHi);
+   auto Desired0 = GetReg(Op->DesiredLo);
+   auto Desired1 = GetReg(Op->DesiredHi);
++  if (GuestPageTable) {
++    PTSize = 2 * IR::OpSizeToSize(IROp->ElementSize);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+ 
+   const auto EmitSize = IROp->ElementSize == IR::OpSize::i64Bit ? ARMEmitter::Size::i64Bit : ARMEmitter::Size::i32Bit;
+@@ -99,6 +103,10 @@ DEF_OP(CAS) {
+ 
+   auto Expected = GetReg(Op->Expected);
+   auto Desired = GetReg(Op->Desired);
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Dst = GetReg(Node);
+ 
+@@ -146,6 +154,10 @@ DEF_OP(AtomicSwap) {
+                                                                                                                                  "d CAS "
+                                                                                                                                  "size");
+ 
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Src = GetReg(Op->Value);
+ 
+@@ -172,6 +184,10 @@ DEF_OP(AtomicFetchAdd) {
+   const auto EmitSize = ConvertSize(IROp);
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Src = GetReg(Op->Value);
+ 
+@@ -193,6 +209,10 @@ DEF_OP(AtomicFetchSub) {
+   const auto EmitSize = ConvertSize(IROp);
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Src = GetReg(Op->Value);
+ 
+@@ -215,6 +235,10 @@ DEF_OP(AtomicFetchAnd) {
+   const auto EmitSize = ConvertSize(IROp);
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Src = GetReg(Op->Value);
+ 
+@@ -237,6 +261,10 @@ DEF_OP(AtomicFetchCLR) {
+   const auto EmitSize = ConvertSize(IROp);
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Src = GetReg(Op->Value);
+ 
+@@ -258,6 +286,10 @@ DEF_OP(AtomicFetchOr) {
+   const auto EmitSize = ConvertSize(IROp);
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Src = GetReg(Op->Value);
+ 
+@@ -279,6 +311,10 @@ DEF_OP(AtomicFetchXor) {
+   const auto EmitSize = ConvertSize(IROp);
+   const auto SubEmitSize = ConvertSubRegSize8(IROp->Size);
+ 
++  if (GuestPageTable) {
++    PTSize = IR::OpSizeToSize(IROp->Size);
++    PTAlign = true;
++  }
+   auto MemSrc = GuestHostAddr(GetReg(Op->Addr));
+   auto Src = GetReg(Op->Value);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 960bd0e..690797b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -118,6 +118,130 @@ static void PrintVectorValue(uint64_t Value, uint64_t ValueUpper) {
+ }
+ } // namespace
+ 
++// SW2XBOX: SW2XBOX_BLOCKPROF=1: a counter at each IR block's start, in a side table that is never freed
++// (so the app's reader on another thread only ever reads plain memory), with the block's guest eip,
++// guest instruction count, host code size and page-table lookups emitted, recorded at compile time.
++// Off (no code emitted) when the env is unset; decided at each block's compile.
++extern "C" {
++struct SW2BlockProf {
++  uint64_t n;
++  uint32_t eip, host;
++  uint16_t insns, loads, stores, pad;
++};
++// The table grows in chunks, never freed or moved (the JIT's counters point into them).
++static constexpr uint32_t SW2BPChunkBits = 16, SW2BPChunks = 48;
++SW2BlockProf* g_sw2_bp_chunk[SW2BPChunks];
++volatile uint32_t g_sw2_bp_n;
++}
++static bool SW2BlockProfOn() {
++  static int On = -1;
++  if (On < 0) {
++    const char* E = getenv("SW2XBOX_BLOCKPROF");
++    On = E && E[0] == '1';
++  }
++  return On;
++}
++static SW2BlockProf* SW2BlockProfSlot(uint32_t i) {
++  const uint32_t c = i >> SW2BPChunkBits;
++  if (c >= SW2BPChunks) {
++    return nullptr;
++  }
++  if (!g_sw2_bp_chunk[c]) {
++    g_sw2_bp_chunk[c] = static_cast<SW2BlockProf*>(calloc(1u << SW2BPChunkBits, sizeof(SW2BlockProf)));
++    if (!g_sw2_bp_chunk[c]) {
++      return nullptr;
++    }
++  }
++  return &g_sw2_bp_chunk[c][i & ((1u << SW2BPChunkBits) - 1)];
++}
++
++// The profile, summed by guest eip (retranslations add up): the top 40 by count x host bytes, and totals.
++// Reads the table only (plain memory; the JIT writes it): fine from any thread.
++extern "C" void sw2_blockprof_dump(void (*Log)(const char*), const char* When, void (*Code)(uint32_t Eip, char* Out, size_t Size)) {
++  if (!g_sw2_bp_chunk[0] || !Log) {
++    return;
++  }
++  // each dump covers the window since the one before (a slot's runs then minus its runs now)
++  static uint64_t* Prev[SW2BPChunks];
++  struct Agg {
++    uint32_t eip, host, insns, loads, stores, slots;
++    uint64_t n, w;
++  };
++  static Agg* A;
++  const uint32_t Cap = 1u << 18;
++  if (!A && !(A = static_cast<Agg*>(calloc(Cap, sizeof(Agg))))) {
++    return;
++  }
++  memset(A, 0, Cap * sizeof(Agg));
++  const uint32_t N = g_sw2_bp_n;
++  uint64_t TotN = 0, TotHost = 0, TotInsns = 0, TotLoads = 0, TotStores = 0;
++  uint32_t Fresh = 0, Distinct = 0;
++  static uint32_t PrevN;
++  for (uint32_t i = 0; i < N; i++) {
++    const uint32_t ci = i >> SW2BPChunkBits, li = i & ((1u << SW2BPChunkBits) - 1);
++    if (!g_sw2_bp_chunk[ci]) {
++      break;
++    }
++    if (!Prev[ci] && !(Prev[ci] = static_cast<uint64_t*>(calloc(1u << SW2BPChunkBits, sizeof(uint64_t))))) {
++      break;
++    }
++    const SW2BlockProf& B = g_sw2_bp_chunk[ci][li];
++    const uint64_t Now = B.n;
++    const uint64_t c = Now - Prev[ci][li];
++    Prev[ci][li] = Now;
++    if (i >= PrevN) {
++      Fresh++;
++    }
++    if (!c) {
++      continue;
++    }
++    TotN += c, TotHost += c * B.host, TotInsns += c * B.insns, TotLoads += c * B.loads, TotStores += c * B.stores;
++    uint32_t h = (B.eip * 2654435761u) >> 14;
++    while (A[h].slots && A[h].eip != B.eip) {
++      h = (h + 1) & (Cap - 1);
++    }
++    if (!A[h].slots && ++Distinct >= Cap - 1) {
++      continue;   // (the totals still count it)
++    }
++    Agg& a = A[h];
++    a.eip = B.eip, a.n += c, a.w += c * B.host, a.slots++;
++    a.host = B.host, a.insns = B.insns, a.loads = B.loads, a.stores = B.stores;   // the latest translation's shape
++  }
++  PrevN = N;
++  char L[320];
++  snprintf(L, sizeof(L), "blockprof %s (since the last dump): %u blocks compiled in all, %u new; executed: %llu block entries, %llu guest instructions, %llu host bytes "
++           "(%.1f per guest instruction), page-table lookups %llu loads + %llu stores (%.2f per guest instruction)",
++           When, N, Fresh, (unsigned long long)TotN, (unsigned long long)TotInsns, (unsigned long long)TotHost,
++           TotInsns ? (double)TotHost / (double)TotInsns : 0.0, (unsigned long long)TotLoads, (unsigned long long)TotStores,
++           TotInsns ? (double)(TotLoads + TotStores) / (double)TotInsns : 0.0);
++  Log(L);
++  uint64_t Cum = 0;
++  for (int k = 0; k < 40; k++) {
++    uint32_t Best = Cap;
++    uint64_t BestW = 0;
++    for (uint32_t h = 0; h < Cap; h++) {
++      const uint64_t w = A[h].w;
++      if (A[h].slots && w > BestW) {
++        Best = h, BestW = w;
++      }
++    }
++    if (Best == Cap) {
++      break;
++    }
++    Agg& a = A[Best];
++    Cum += BestW;
++    char C[160] = "";
++    if (Code && k < 12) {
++      Code(a.eip, C, sizeof(C));
++    }
++    snprintf(L, sizeof(L), "blockprof #%d eip %08x: %llu runs x %u host bytes = %.1f%% (top %d: %.1f%%) of host bytes run; %u guest insns, %u loads %u stores looked up; %u translations%s%s",
++             k + 1, a.eip, (unsigned long long)a.n, a.host, TotHost ? 100.0 * (double)BestW / (double)TotHost : 0.0, k + 1,
++             TotHost ? 100.0 * (double)Cum / (double)TotHost : 0.0, a.insns, a.loads, a.stores, a.slots, C[0] ? " | code " : "", C);
++    Log(L);
++    a.slots = 0;
++  }
++}
++
+ namespace FEXCore::CPU {
+ 
+ void Arm64JITCore::Op_Unhandled(const IR::IROp_Header* IROp, IR::Ref Node) {
+@@ -902,6 +1026,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ 
+   // Prepare restart via long jump in case branch encoding fails.
+   // This uses UncheckedLongJump since we don't implement std::longjmp in WoA setups
++  BPStart = SW2BlockProfOn() ? g_sw2_bp_n : 0;
+   switch (static_cast<RestartOptions::Control>(FEXCore::UncheckedLongJump::SetJump(ThreadState->RestartJump))) {
+   case RestartOptions::Control::Incoming:
+     // Nothing
+@@ -915,6 +1040,9 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   default: LOGMAN_MSG_A_FMT("Unhandled Arm64 restart condition!");
+   }
+ 
++  if (SW2BlockProfOn()) {
++    g_sw2_bp_n = BPStart;   // a restarted compile reuses its slots
++  }
+   uint32_t SSACount = IR->GetSSACount();
+   JumpTargets.clear();
+   CallReturnTargets.clear();
+@@ -1024,8 +1152,29 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ 
+       BindOrRestart(Target);
+     }
++    PTCInvalidate();   // SW2XBOX_PT_CSE: nothing kept into a block (reached from anywhere)
++
++    SW2BlockProf* BP = nullptr;
++    if (SW2BlockProfOn() && (BP = SW2BlockProfSlot(g_sw2_bp_n))) {
++      g_sw2_bp_n = g_sw2_bp_n + 1;
++      *BP = {};
++      BP->eip = static_cast<uint32_t>(Entry + BlockIROp->GuestEntryOffset);
++      BPLoads = BPStores = 0;
++      // n++ with temps only: no flags touched
++      LoadConstant(ARMEmitter::Size::i64Bit, TMP1, reinterpret_cast<uint64_t>(&BP->n));
++      ldr(TMP2, TMP1, 0);
++      add(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
++      str(TMP2, TMP1, 0);
++    }
++    uint32_t BPInsns = 0;
+ 
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      const auto PTCOpStart = GetCursorAddress<const uint32_t*>();
++      if (BP && IROp->Op == FEXCore::IR::IROps::OP_GUESTOPCODE) {
++        if (!BPInsns++) {   // a non-entry IR block has offset 0: its first instruction gives its address
++          BP->eip = static_cast<uint32_t>(Entry + IROp->C<IR::IROp_GuestOpcode>()->GuestEntryOffset);
++        }
++      }
+       switch (IROp->Op) {
+ #define REGISTER_OP(op, x) \
+   case FEXCore::IR::IROps::OP_##op: Op_##x(IROp, CodeNode); break
+@@ -1036,6 +1185,23 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ 
+       default: Op_Unhandled(IROp, CodeNode); break;
+       }
++      if (PTCSE) {
++        // SW2XBOX_PT_CSE: an op that calls out (a blr other than the memory slow path's stub:
++        // a helper, a syscall, anything that can run C and change the tables) ends the kept lookup
++        const uint32_t StubLdr = 0xF9400000u | (static_cast<uint32_t>(offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSlowMemStub) / 8) << 10) |
++                                 (static_cast<uint32_t>(STATE.Idx()) << 5);
++        const auto End = GetCursorAddress<const uint32_t*>();
++        for (auto P = PTCOpStart; P < End; P++) {
++          const uint32_t W = *P;
++          if ((W & 0xFFFFFC1Fu) == 0xD63F0000u) {   // blr Xn
++            const uint32_t Rn = (W >> 5) & 31;
++            if (!(P > PTCOpStart && P[-1] == (StubLdr | Rn))) {
++              PTCInvalidate();
++              break;
++            }
++          }
++        }
++      }
+ #ifdef __SWITCH__
+       // Horizon: no guard-page fault to catch an overflowing temp buffer. Check after every op
+       // (an op stays well inside the spare page past UsableBufferRange) and restart bigger.
+@@ -1045,6 +1211,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ #endif
+     }
+ 
++    if (BP) {
++      BP->host = static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode);
++      BP->insns = static_cast<uint16_t>(BPInsns > 65535 ? 65535 : BPInsns);
++      BP->loads = static_cast<uint16_t>(BPLoads > 65535 ? 65535 : BPLoads);
++      BP->stores = static_cast<uint16_t>(BPStores > 65535 ? 65535 : BPStores);
++    }
+     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+                                     static_cast<uint32_t>(GetCursorAddress<uint8_t*>() - BlockStartHostCode)});
+   }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 19079e8..262bde7 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -354,10 +354,63 @@ private:
+     if (Dst == Addr && Dst == REG_MEMADDR) {
+       LOGMAN_MSG_A_FMT("PageTableLookupTo: Dst == Addr == REG_MEMADDR");
+     }
++    // An access of more than a byte that runs into the next page goes to the slow path too
++    // (the next page need not follow in host memory): (Addr & 0xfff) + Size - 1 >= 4096.
++    // No flags are touched: NZCV holds the guest's.
++    const uint32_t Size = PTSize;
++    const bool Align = PTAlign;
++    if (PTLoad && !Align) {
++      BPLoads++;
++    } else {
++      BPStores++;
++    }
++    PTSize = 0;
++    PTAlign = false;
++    ARMEmitter::ForwardLabel Fast, Slow;
++    if (Align && Size > 1) {
++      // An atomic: one not aligned to its size goes to the slow path, which emulates it
++      // (the host's atomics fault on a misaligned address, and one may cross a page).
++      and_(ARMEmitter::Size::i64Bit, Idx, Addr, Size - 1);
++      (void)cbnz(ARMEmitter::Size::i64Bit, Idx, &Slow);
++    } else if (Size > 1) {
++      and_(ARMEmitter::Size::i64Bit, Idx, Addr, 0xfff);
++      add(ARMEmitter::Size::i64Bit, Idx, Idx, Size - 1);
++      (void)tbnz(Idx, 12, &Slow);
++    }
++    if (PTCSE && PTLoad && !Align) {
++      // SW2XBOX_PT_CSE: the loads' entry of the page looked up last in this block is kept:
++      // REG_PTC_TAG its page index (PTC_INVALID: none), REG_PTC_ENT the entry (never a slow one).
++      // The same page again: no table load. Kept across ops (they don't write r22/r23) and
++      // dropped at each IR block's start and after any op that calls out (JIT.cpp), the only
++      // ways the loads' table can change under a block. The slow path resumes after the add.
++      ARMEmitter::ForwardLabel Hit, Miss;
++      ubfx(ARMEmitter::Size::i64Bit, Idx, Addr, 12, 20);
++      sub(ARMEmitter::Size::i64Bit, Idx, Idx, REG_PTC_TAG);
++      (void)cbz(ARMEmitter::Size::i64Bit, Idx, &Hit);
++      ubfx(ARMEmitter::Size::i64Bit, Idx, Addr, 12, 20);
++      add(ARMEmitter::Size::i64Bit, Idx, Idx, 256, true);
++      ldr(Idx.X(), REG_MEMBASE, Idx.X(), ARMEmitter::ExtendedType::LSL_64, 3);
++      (void)tbnz(Idx, 63, &Slow);
++      mov(ARMEmitter::Size::i64Bit, REG_PTC_ENT, Idx);
++      ubfx(ARMEmitter::Size::i64Bit, REG_PTC_TAG, Addr, 12, 20);
++      (void)b(&Hit);
++      (void)Bind(&Slow);
++      str(Addr.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SlowMemAddr));
++      ldr(Idx.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSlowMemStub));
++      blr(Idx);
++      (void)Bind(&Hit);
++      // (the slow path's handler takes Xd from this add and computes the address itself)
++      add(ARMEmitter::Size::i64Bit, Dst, REG_PTC_ENT, Addr, ARMEmitter::ExtendedType::UXTW, 0);
++      return;
++    }
+     ubfx(ARMEmitter::Size::i64Bit, Idx, Addr, 12, 20);
++    if (PTLoad && !Align) {
++      // A load: the loads' table, 1 << 20 entries on (hakuX vm.h NC_PT_LOADS): no watch there.
++      add(ARMEmitter::Size::i64Bit, Idx, Idx, 256, true);
++    }
+     ldr(Idx.X(), REG_MEMBASE, Idx.X(), ARMEmitter::ExtendedType::LSL_64, 3);
+-    ARMEmitter::ForwardLabel Fast;
+     (void)tbz(Idx, 63, &Fast);
++    (void)Bind(&Slow);
+     str(Addr.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SlowMemAddr));
+     ldr(Idx.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSlowMemStub));
+     blr(Idx);
+@@ -365,9 +418,41 @@ private:
+     add(ARMEmitter::Size::i64Bit, Dst, Idx, Addr, ARMEmitter::ExtendedType::UXTW, 0);
+   }
+ 
++  // SW2XBOX_PT_CSE: the kept loads' lookup (see PageTableLookupTo); r22/r23 are callee-saved, so
++  // C called from a block keeps them, and they are out of the allocator (Arm64Emitter.cpp).
++  static constexpr ARMEmitter::Register REG_PTC_TAG = ARMEmitter::Reg::r22;
++  static constexpr ARMEmitter::Register REG_PTC_ENT = ARMEmitter::Reg::r23;
++  static constexpr uint32_t PTC_INVALID = 1u << 20;   // above any page index (20 bits)
++  void PTCInvalidate() {
++    if (PTCSE) {
++      movz(ARMEmitter::Size::i64Bit, REG_PTC_TAG, PTC_INVALID >> 16, 16);
++    }
++  }
++
+   // SW2XBOX: page-table mode only. r30 is not allocated there: it holds Base + Offset
+   // (32-bit wrap) so that the translated page is the one the access is in.
+   static constexpr ARMEmitter::Register REG_PTADDR = ARMEmitter::Reg::r30;
++  // SW2XBOX: the size in bytes of the access the next page-table lookup is for (0: unknown,
++  // not checked for a page straddle). Set by the memory ops, consumed by the lookup.
++  uint32_t PTSize = 0;
++  // SW2XBOX: the next lookup is an atomic's: misaligned (to PTSize) goes to the slow path.
++  bool PTAlign = false;
++  // SW2XBOX: the op being emitted only loads: its lookups use the loads' table (a watched
++  // page is fast there). Set for the op by PTLoadScope.
++  bool PTLoad = false;
++  // SW2XBOX: SW2XBOX_BLOCKPROF: page-table lookups emitted in the block being compiled (by kind)
++  uint32_t BPLoads = 0, BPStores = 0;
++  uint32_t BPStart = 0;     // the profile's next slot when this compile began (a restart gives its slots back)
++  struct PTLoadScope {
++    Arm64JITCore* J;
++    explicit PTLoadScope(Arm64JITCore* j)
++      : J(j) {
++      J->PTLoad = true;
++    }
++    ~PTLoadScope() {
++      J->PTLoad = false;
++    }
++  };
+   ARMEmitter::Register PTHostAddrOffset(ARMEmitter::Register Base, int64_t Offset) {
+     if (Offset == 0) {
+       GuestHostAddrTo(REG_MEMADDR, Base);
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index bcf4018..a035124 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -14,6 +14,7 @@ $end_info$
+ #include "Interface/IR/RegisterAllocationData.h"
+ #include <FEXCore/Utils/CompilerDefs.h>
+ #include <FEXCore/Utils/MathUtils.h>
++#include <cstdlib>
+ 
+ namespace FEXCore::CPU {
+ 
+@@ -589,6 +590,7 @@ ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
+ #ifndef ARCHITECTURE_arm64ec
+   if (GuestPageTable) {
+     uint64_t Const;
++    PTSize = IR::OpSizeToSize(AccessSize);
+     if (Offset.IsInvalid()) {
+       return ARMEmitter::ExtendedMemOperand(GuestHostAddr(Base).X(), ARMEmitter::IndexType::OFFSET, 0);
+     } else if (IsInlineConstant(Offset, &Const)) {
+@@ -731,6 +733,7 @@ ARMEmitter::SVEMemOperand Arm64JITCore::GenerateSVEMemOperand(IR::OpSize AccessS
+ }
+ 
+ DEF_OP(LoadMem) {
++  PTLoadScope PTL_(this);   // SW2XBOX: the loads' table
+   const auto Op = IROp->C<IR::IROp_LoadMem>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -794,7 +797,29 @@ DEF_OP(LoadMemHost) {
+ }
+ 
+ DEF_OP(LoadMemPair) {
++  PTLoadScope PTL_(this);   // SW2XBOX: the loads' table
+   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
++  if (GuestPageTable) {
++    // SW2XBOX: one lookup per element (see PushTwo). A destination that is also the base
++    // register is loaded last.
++    const auto Base = GetReg(Op->Addr);
++    const auto Elem = IR::OpSizeToSize(IROp->Size);
++    auto One = [&](int Which) {
++      PTSize = Elem;
++      const auto Host = PTHostAddrOffset(Base, static_cast<int64_t>(Op->Offset) + Which * Elem);
++      if (Op->Class == IR::RegClass::GPR) {
++        const auto D = GetReg(Which ? Op->OutValue2 : Op->OutValue1);
++        Elem == 8 ? ldr(D.X(), Host, 0) : ldr(D.W(), Host, 0);
++      } else {
++        const auto D = GetVReg(Which ? Op->OutValue2 : Op->OutValue1);
++        Elem == 16 ? ldr(D.Q(), Host, 0) : Elem == 8 ? ldr(D.D(), Host, 0) : ldr(D.S(), Host, 0);
++      }
++    };
++    const bool FirstIsBase = Op->Class == IR::RegClass::GPR && GetReg(Op->OutValue1) == Base;
++    One(FirstIsBase ? 1 : 0);
++    One(FirstIsBase ? 0 : 1);
++    return;
++  }
+   const auto Addr = GuestPageTable ? PTHostAddrOffset(GetReg(Op->Addr), Op->Offset) : GuestHostAddr(GetReg(Op->Addr));
+   const int32_t PairOffset = GuestPageTable ? 0 : Op->Offset;
+ 
+@@ -821,6 +846,7 @@ DEF_OP(LoadMemPair) {
+ }
+ 
+ DEF_OP(LoadMemTSO) {
++  PTLoadScope PTL_(this);   // SW2XBOX: the loads' table
+   const auto Op = IROp->C<IR::IROp_LoadMemTSO>();
+   if (HasGuestMemBase()) {
+     ERROR_AND_DIE_FMT("TSO memory ops need TSO emulation, which a guest memory base excludes");
+@@ -1425,6 +1451,7 @@ DEF_OP(VLoadVectorGatherMaskedQPS) {
+ }
+ 
+ DEF_OP(VLoadVectorElement) {
++  PTLoadScope PTL_(this);   // SW2XBOX: the loads' table
+   const auto Op = IROp->C<IR::IROp_VLoadVectorElement>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1497,6 +1524,7 @@ DEF_OP(VStoreVectorElement) {
+ }
+ 
+ DEF_OP(VBroadcastFromMem) {
++  PTLoadScope PTL_(this);   // SW2XBOX: the loads' table
+   const auto Op = IROp->C<IR::IROp_VBroadcastFromMem>();
+   const auto OpSize = IROp->Size;
+ 
+@@ -1557,6 +1585,7 @@ DEF_OP(Push) {
+       Src = TMP1;
+     }
+     sub(ARMEmitter::Size::i32Bit, Dst, AddrSrc, ValueSize);
++    PTSize = ValueSize;
+     const auto Mem = GuestPageTable ? ARMEmitter::ExtendedMemOperand(GuestHostAddr(Dst).X(), ARMEmitter::IndexType::OFFSET, 0) :
+                                       ARMEmitter::ExtendedMemOperand(REG_MEMBASE, Dst.X(), ARMEmitter::ExtendedType::UXTW, 0);
+     switch (ValueSize) {
+@@ -1656,6 +1685,17 @@ DEF_OP(PushTwo) {
+ 
+   if (HasGuestMemBase()) {
+     sub(ARMEmitter::Size::i32Bit, Dst, Dst, 2 * ValueSize);
++    if (GuestPageTable) {
++      // SW2XBOX: the two slots may be in two guest pages that aren't adjacent in host memory
++      // (a push pair at a page's first dword: Halo's stack argument lost, r74): one lookup each.
++      PTSize = ValueSize;
++      auto Host = GuestHostAddr(Dst);
++      ValueSize == 8 ? str(Src1.X(), Host, 0) : str(Src1.W(), Host, 0);
++      PTSize = ValueSize;
++      Host = PTHostAddrOffset(Dst, ValueSize);
++      ValueSize == 8 ? str(Src2.X(), Host, 0) : str(Src2.W(), Host, 0);
++      return;
++    }
+     const auto Host = GuestHostAddr(Dst);
+     switch (ValueSize) {
+     case 4: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), Host, 0); break;
+@@ -1682,6 +1722,7 @@ DEF_OP(PushTwo) {
+ }
+ 
+ DEF_OP(Pop) {
++  PTLoadScope PTL_(this);   // SW2XBOX: the loads' table
+   const auto Op = IROp->C<IR::IROp_Pop>();
+   const auto Size = IR::OpSizeToSize(Op->Size);
+   const auto Addr = GetReg(Op->InoutAddr);
+@@ -1690,6 +1731,7 @@ DEF_OP(Pop) {
+   LOGMAN_THROW_A_FMT(Dst != Addr, "Invalid");
+ 
+   if (HasGuestMemBase()) {
++    PTSize = Size;
+     const auto Mem = GuestPageTable ? ARMEmitter::ExtendedMemOperand(GuestHostAddr(Addr).X(), ARMEmitter::IndexType::OFFSET, 0) :
+                                       ARMEmitter::ExtendedMemOperand(REG_MEMBASE, Addr.X(), ARMEmitter::ExtendedType::UXTW, 0);
+     switch (Size) {
+@@ -1728,6 +1770,7 @@ DEF_OP(Pop) {
+ }
+ 
+ DEF_OP(PopTwo) {
++  PTLoadScope PTL_(this);   // SW2XBOX: the loads' table
+   const auto Op = IROp->C<IR::IROp_PopTwo>();
+   const auto Size = IR::OpSizeToSize(Op->Size);
+   const auto Addr = GetReg(Op->InoutAddr);
+@@ -1742,6 +1785,17 @@ DEF_OP(PopTwo) {
+   LOGMAN_THROW_A_FMT(Dst1 != Addr && Dst2 != Addr, "Invalid");
+   LOGMAN_THROW_A_FMT(Dst1 != Dst2, "Invalid");
+ 
++  if (HasGuestMemBase() && GuestPageTable) {
++    // SW2XBOX: one lookup per slot (see PushTwo). Addr is neither destination.
++    PTSize = Size;
++    auto Host = GuestHostAddr(Addr);
++    Size == 8 ? ldr(Dst1.X(), Host, 0) : ldr(Dst1.W(), Host, 0);
++    PTSize = Size;
++    Host = PTHostAddrOffset(Addr, Size);
++    Size == 8 ? ldr(Dst2.X(), Host, 0) : ldr(Dst2.W(), Host, 0);
++    add(ARMEmitter::Size::i32Bit, Addr, Addr, 2 * Size);
++    return;
++  }
+   if (HasGuestMemBase()) {
+     const auto Host = GuestHostAddr(Addr);
+     switch (Size) {
+@@ -1885,6 +1939,23 @@ DEF_OP(LoadMemX87SVEOptPredicate) {
+ DEF_OP(StoreMemPair) {
+   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
+   const auto OpSize = IROp->Size;
++  if (GuestPageTable) {
++    // SW2XBOX: one lookup per element (see PushTwo).
++    const auto Base = GetReg(Op->Addr);
++    const auto Elem = IR::OpSizeToSize(OpSize);
++    for (int Which = 0; Which < 2; Which++) {
++      PTSize = Elem;
++      const auto Host = PTHostAddrOffset(Base, static_cast<int64_t>(Op->Offset) + Which * Elem);
++      if (Op->Class == IR::RegClass::GPR) {
++        const auto S = GetZeroableReg(Which ? Op->Value2 : Op->Value1);
++        Elem == 8 ? str(S.X(), Host, 0) : str(S.W(), Host, 0);
++      } else {
++        const auto S = GetVReg(Which ? Op->Value2 : Op->Value1);
++        Elem == 16 ? str(S.Q(), Host, 0) : Elem == 8 ? str(S.D(), Host, 0) : str(S.S(), Host, 0);
++      }
++    }
++    return;
++  }
+   const auto Addr = GuestPageTable ? PTHostAddrOffset(GetReg(Op->Addr), Op->Offset) : GuestHostAddr(GetReg(Op->Addr));
+   const int32_t PairOffset = GuestPageTable ? 0 : Op->Offset;
+ 
+@@ -1985,6 +2056,22 @@ DEF_OP(StoreMemTSO) {
+   }
+ }
+ 
++
++// SW2XBOX r196: short rep movs / rep stos natively in page-table mode. Forward only (the direction flag
++// clear, inline or tested at run time), a count of 1 or more, at most 4095 bytes, and each range inside
++// one page whose entry isn't slow (the stores' table for the destination: watched and code pages are slow
++// there, so a store into code still goes through the handler; the loads' table for the source). Element by
++// element in order, as x86 does (an overlapping forward move repeats as on the CPU). Anything else: the
++// slow-path handler as before. SW2XBOX_STRING_C=1: always the handler (A/B). No flags touched (NZCV holds
++// the guest's). Uses TMP1-TMP4 and r30 (REG_PTADDR, not allocated in page-table mode).
++static bool SW2StringNative() {
++  static int On = -1;
++  if (On < 0) {
++    const char* E = getenv("SW2XBOX_STRING_C");
++    On = !(E && E[0] == '1');
++  }
++  return On;
++}
+ DEF_OP(MemSet) {
+   const auto Op = IROp->C<IR::IROp_MemSet>();
+ 
+@@ -2009,6 +2096,47 @@ DEF_OP(MemSet) {
+   //
+   // Counter is decremented regardless.
+ 
++  ARMEmitter::ForwardLabel SW2Done {};
++  const bool SW2Fast = GuestPageTable && SW2StringNative() &&
++                       (!DirectionIsInline || static_cast<int64_t>(DirectionConstant) >= 0) && Size <= 8;
++  ARMEmitter::ForwardLabel SW2Slow {};
++  if (SW2Fast) {
++    if (!DirectionIsInline) {
++      (void)tbnz(DirectionReg, 1, &SW2Slow);
++    }
++    (void)cbz(ARMEmitter::Size::i64Bit, Length, &SW2Slow);
++    // the segment base (ES in 32-bit code) added as the handler does: a 32-bit address
++    ARMEmitter::Register SW2Addr = MemReg;
++    if (!Op->Prefix.IsInvalid()) {
++      add(ARMEmitter::Size::i32Bit, TMP3, MemReg, GetReg(Op->Prefix));
++      SW2Addr = TMP3;
++    }
++    lsl(ARMEmitter::Size::i64Bit, TMP1, Length, FEXCore::ilog2(Size));       // bytes
++    lsr(ARMEmitter::Size::i64Bit, TMP4, Length, 12 - FEXCore::ilog2(Size));  // the count itself bounded (no wrap in the shift)
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &SW2Slow);                    // 4096 or more
++    and_(ARMEmitter::Size::i64Bit, TMP2, SW2Addr, 0xfff);
++    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++    sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
++    (void)tbnz(TMP2, 12, &SW2Slow);                                          // runs into the next page
++    ubfx(ARMEmitter::Size::i64Bit, TMP2, SW2Addr, 12, 20);
++    ldr(TMP2, REG_MEMBASE, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
++    (void)tbnz(TMP2, 63, &SW2Slow);                                          // watched, code, device, unmapped
++    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, SW2Addr, ARMEmitter::ExtendedType::UXTW, 0);
++    mov(ARMEmitter::Size::i64Bit, REG_PTADDR, Length);
++    ARMEmitter::BiDirectionalLabel Loop {};
++    (void)Bind(&Loop);
++    switch (Size) {
++    case 1: strb<ARMEmitter::IndexType::POST>(Value.W(), TMP2, 1); break;
++    case 2: strh<ARMEmitter::IndexType::POST>(Value.W(), TMP2, 2); break;
++    case 4: str<ARMEmitter::IndexType::POST>(Value.W(), TMP2, 4); break;
++    default: str<ARMEmitter::IndexType::POST>(Value.X(), TMP2, 8); break;
++    }
++    sub(ARMEmitter::Size::i64Bit, REG_PTADDR, REG_PTADDR, 1);
++    (void)cbnz(ARMEmitter::Size::i64Bit, REG_PTADDR, &Loop);
++    add(ARMEmitter::Size::i64Bit, Dst.X(), MemReg.X(), TMP1);
++    (void)b(&SW2Done);
++    (void)Bind(&SW2Slow);
++  }
+   if (GuestPageTable) {
+     // SW2XBOX: pages need not be contiguous in host memory: the slow-path handler does it.
+     const uint32_t Kind = 2 | (FEXCore::ilog2(Size) << 4) | (DirectionIsInline ? 0x40 : 0) |
+@@ -2020,6 +2148,9 @@ DEF_OP(MemSet) {
+     udf(Kind);
+     udf(MemReg.Idx() | (Value.Idx() << 5) | (Length.Idx() << 10));
+     udf((DirectionIsInline ? 31 : DirectionReg.Idx()) | (Dst.Idx() << 5) | (PrefixIdx << 10));
++    if (SW2Fast) {
++      (void)Bind(&SW2Done);
++    }
+     return;
+   }
+ 
+@@ -2267,6 +2398,54 @@ DEF_OP(MemCpy) {
+   //
+   // Counter is decremented regardless.
+ 
++  ARMEmitter::ForwardLabel SW2Done {};
++  const bool SW2Fast = GuestPageTable && SW2StringNative() && (!DirectionIsInline || static_cast<int64_t>(DirectionConstant) >= 0) &&
++                       Size <= 8;
++  ARMEmitter::ForwardLabel SW2Slow {};
++  if (SW2Fast) {
++    if (!DirectionIsInline) {
++      (void)tbnz(DirectionReg, 1, &SW2Slow);
++    }
++    (void)cbz(ARMEmitter::Size::i64Bit, Length, &SW2Slow);
++    lsl(ARMEmitter::Size::i64Bit, TMP1, Length, FEXCore::ilog2(Size));       // bytes
++    lsr(ARMEmitter::Size::i64Bit, TMP4, Length, 12 - FEXCore::ilog2(Size));  // the count itself bounded (no wrap in the shift)
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &SW2Slow);
++    and_(ARMEmitter::Size::i64Bit, TMP2, MemRegDest, 0xfff);
++    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP1);
++    sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
++    (void)tbnz(TMP2, 12, &SW2Slow);
++    and_(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc, 0xfff);
++    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, TMP1);
++    sub(ARMEmitter::Size::i64Bit, TMP3, TMP3, 1);
++    (void)tbnz(TMP3, 12, &SW2Slow);
++    ubfx(ARMEmitter::Size::i64Bit, TMP2, MemRegDest, 12, 20);                // the stores' table
++    ldr(TMP2, REG_MEMBASE, TMP2, ARMEmitter::ExtendedType::LSL_64, 3);
++    (void)tbnz(TMP2, 63, &SW2Slow);
++    ubfx(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc, 12, 20);                 // the loads' table
++    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, 256, true);
++    ldr(TMP3, REG_MEMBASE, TMP3, ARMEmitter::ExtendedType::LSL_64, 3);
++    (void)tbnz(TMP3, 63, &SW2Slow);
++    add(ARMEmitter::Size::i64Bit, TMP2, TMP2, MemRegDest, ARMEmitter::ExtendedType::UXTW, 0);
++    add(ARMEmitter::Size::i64Bit, TMP3, TMP3, MemRegSrc, ARMEmitter::ExtendedType::UXTW, 0);
++    mov(ARMEmitter::Size::i64Bit, REG_PTADDR, Length);
++    ARMEmitter::BiDirectionalLabel Loop {};
++    (void)Bind(&Loop);
++    switch (Size) {
++    case 1: ldrb<ARMEmitter::IndexType::POST>(TMP4.W(), TMP3, 1); strb<ARMEmitter::IndexType::POST>(TMP4.W(), TMP2, 1); break;
++    case 2: ldrh<ARMEmitter::IndexType::POST>(TMP4.W(), TMP3, 2); strh<ARMEmitter::IndexType::POST>(TMP4.W(), TMP2, 2); break;
++    case 4: ldr<ARMEmitter::IndexType::POST>(TMP4.W(), TMP3, 4); str<ARMEmitter::IndexType::POST>(TMP4.W(), TMP2, 4); break;
++    default: ldr<ARMEmitter::IndexType::POST>(TMP4, TMP3, 8); str<ARMEmitter::IndexType::POST>(TMP4, TMP2, 8); break;
++    }
++    sub(ARMEmitter::Size::i64Bit, REG_PTADDR, REG_PTADDR, 1);
++    (void)cbnz(ARMEmitter::Size::i64Bit, REG_PTADDR, &Loop);
++    // outputs as the handler gives them (64-bit adds); into temps first, as Dst0/Dst1 may be inputs
++    add(ARMEmitter::Size::i64Bit, TMP2, MemRegDest, TMP1);
++    add(ARMEmitter::Size::i64Bit, TMP3, MemRegSrc, TMP1);
++    mov(ARMEmitter::Size::i64Bit, Dst0, TMP2);
++    mov(ARMEmitter::Size::i64Bit, Dst1, TMP3);
++    (void)b(&SW2Done);
++    (void)Bind(&SW2Slow);
++  }
+   if (GuestPageTable) {
+     // SW2XBOX: see MemSet.
+     const uint32_t Kind = 1 | (FEXCore::ilog2(Size) << 4) | (DirectionIsInline ? 0x40 : 0) |
+@@ -2276,6 +2455,9 @@ DEF_OP(MemCpy) {
+     udf(Kind);
+     udf(MemRegDest.Idx() | (MemRegSrc.Idx() << 5) | (Length.Idx() << 10));
+     udf((DirectionIsInline ? 31 : DirectionReg.Idx()) | (Dst0.Idx() << 5) | (Dst1.Idx() << 10));
++    if (SW2Fast) {
++      (void)Bind(&SW2Done);
++    }
+     return;
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 0b23030..3dad41f 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -79,17 +79,26 @@ LookupCache::~LookupCache() {
+ }
+ 
+ void LookupCache::ClearL2Cache(const FEXCore::LookupCacheBaseLockToken& lk) {
++#ifdef __SWITCH__
++  LogMan::Msg::IFmt("SW2XBOX: lookup cache L2 full ({} KiB of block backing): cleared", AllocateOffset >> 10);
++#endif
+   // Clear out the page memory
+   // PagePointer and PageMemory are sequential with each other. Clear both at once.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer),
+                                       ctx->Config.VirtualMemSize / FEXCore::Utils::FEX_PAGE_SIZE * 8 + CODE_SIZE, false);
+   AllocateOffset = 0;
++#ifdef __SWITCH__
++  ResetBacking();
++#endif
+ }
+ 
+ void LookupCache::ClearThreadLocalCaches(const LookupCacheWriteLockToken&) {
+   // TODO: Preserve code cache entries?
+   // Clear L1 and L2 by clearing the full cache.
+   FEXCore::Allocator::VirtualDontNeed(reinterpret_cast<void*>(PagePointer), TotalCacheSize, false);
++#ifdef __SWITCH__
++  ResetBacking();   // SW2XBOX: every page pointer is gone: the backing is free again (it was kept counted)
++#endif
+ 
+   // TODO: Rename this member to avoid confusion with code caching
+   CachedCodePages.clear();
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index e99cc06..3f40642 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -10,6 +10,9 @@
+ #include <FEXCore/fextl/robin_map.h>
+ #include <FEXCore/fextl/robin_set.h>
+ #include <FEXCore/fextl/vector.h>
++#include <cstdlib>
++#include <cstring>
++#include "Interface/Core/SW2L2Backing.h"
+ #include <FEXCore/fextl/memory_resource.h>
+ 
+ #include <cstdint>
+@@ -18,6 +21,8 @@
+ #include <utility>
+ #include <mutex>
+ 
++extern "C" uint64_t sw2_translations_dropped;   // SW2XBOX: entries erased by InvalidateRange, all code buffers
++
+ namespace FEXCore {
+ struct LookupCacheBaseLockToken {
+ protected:
+@@ -135,6 +140,7 @@ struct GuestToHostMap {
+       for (const auto& Entry : it->second) {
+         Erase(Entry, lk);
+       }
++      sw2_translations_dropped += it->second.size();   // SW2XBOX: the embedder logs real drops only
+     }
+     CodePages.erase(lower, upper);
+   }
+@@ -416,7 +422,7 @@ private:
+       if (!LocalPagePointer) {
+         // We don't have a page pointer for this address
+         // Allocate one now if we can
+-        uintptr_t NewPageBacking = AllocateBackingForPage();
++        uintptr_t NewPageBacking = AllocateBackingForPage(Address);
+         if (!NewPageBacking) {
+           // Couldn't allocate, clear L2 and retry
+           ClearL2Cache(lk);
+@@ -436,10 +442,31 @@ private:
+     }
+   }
+ 
+-  uintptr_t AllocateBackingForPage() {
++  uintptr_t AllocateBackingForPage(uint64_t PageIndex) {
+     uintptr_t NewBase = AllocateOffset;
+     uintptr_t NewEnd = AllocateOffset + SIZE_PER_PAGE;
+ 
++#ifdef __SWITCH__
++    // SW2XBOX: with the backing full, one page's backing is taken back (the oldest given, in turn)
++    // instead of the whole L2 cleared: a title whose code spans more pages than the backing holds
++    // (Half-Life 2) cleared it every few seconds, and every block went through the slow lookup again.
++    // The page given up just loses its L2 entries (its blocks are found again in the block map).
++    // SW2XBOX_L2_EVICT=0: the upstream clear. The owning thread's lookups only.
++    if (!Backing.Pointers) {
++      Backing.Pointers = reinterpret_cast<uintptr_t*>(PagePointer);
++      Backing.Memory = PageMemory;
++      Backing.SizePerPage = SIZE_PER_PAGE;
++      Backing.Slots = BACKING_PAGES - 1;   // (as upstream: the last piece's end would meet the L1)
++      Backing.Owner = BackingOwner;
++    }
++    const uint64_t Before = Backing.Evictions;
++    const uintptr_t Piece = Backing.Allocate(PageIndex, L2Evict());
++    if (Backing.Evictions != Before && (Backing.Evictions & 4095) == 1) {
++      LogMan::Msg::IFmt("SW2XBOX: lookup cache L2 full: {} page backings taken back in turn so far", Backing.Evictions);
++    }
++    AllocateOffset = Backing.Used * SIZE_PER_PAGE;
++    return Piece;
++#endif
+     if (NewEnd >= CODE_SIZE) {
+       // We ran out of block backing space. Need to clear the block cache and tell the JIT cores to clear their caches as well
+       // Tell whatever is calling this that it needs to do it.
+@@ -475,10 +502,29 @@ private:
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
+ #endif
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
++#ifdef __SWITCH__
++  static constexpr size_t BACKING_PAGES = CODE_SIZE / SIZE_PER_PAGE;
++  uint32_t BackingOwner[BACKING_PAGES] {};   // the guest page index + 1 each backing piece serves (0: none)
++  SW2L2Backing Backing;
++  static bool L2Evict() {
++    static const bool On = [] {
++      const char* E = getenv("SW2XBOX_L2_EVICT");
++      return !(E && E[0] == '0');
++    }();
++    return On;
++  }
++  void ResetBacking() {
++    AllocateOffset = 0;
++    if (Backing.Owner) {
++      Backing.Reset();
++    }
++  }
++#endif
+   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+ 
+   size_t AllocateOffset {};
+ 
++
+   FEXCore::Context::ContextImpl* ctx;
+   uint64_t VirtualMemSize {};
+ 
+diff --git a/FEXCore/Source/Interface/Core/SW2L2Backing.h b/FEXCore/Source/Interface/Core/SW2L2Backing.h
+new file mode 100644
+index 0000000..8bac539
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/SW2L2Backing.h
+@@ -0,0 +1,43 @@
++// SW2XBOX: the lookup cache's L2 block backing, handed out per guest page; when it is full the
++// backing of one page is taken back, the oldest handed out in turn (the page's pointer cleared, its
++// entries zeroed), rather than the whole L2 cleared. No FEX dependencies (tests/l2backing_test.cpp).
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++struct SW2L2Backing {
++  // Pointers: the L2's page pointer table (by guest page index); Memory: the backing, Slots
++  // pieces of SizePerPage bytes; Owner: Slots words (guest page index + 1 each piece serves)
++  uintptr_t* Pointers {};
++  uintptr_t Memory {};
++  size_t SizePerPage {}, Slots {};
++  uint32_t* Owner {};
++  size_t Used {}, Next {};
++  uint64_t Evictions {};
++
++  void Reset() {
++    Used = 0, Next = 0;
++    memset(Owner, 0, Slots * sizeof(*Owner));
++  }
++  // A piece for PageIndex (not yet backed): a fresh one, else (Evict) the oldest given, emptied;
++  // 0 when full and not evicting (the caller clears the L2, as upstream).
++  uintptr_t Allocate(uint64_t PageIndex, bool Evict) {
++    size_t Slot;
++    if (Used < Slots) {
++      Slot = Used++;
++    } else if (Evict) {
++      Slot = Next;
++      Next = (Next + 1) % Slots;
++      if (Owner[Slot]) {
++        Pointers[Owner[Slot] - 1] = 0;
++      }
++      memset(reinterpret_cast<void*>(Memory + Slot * SizePerPage), 0, SizePerPage);
++      Evictions++;
++    } else {
++      return 0;
++    }
++    Owner[Slot] = static_cast<uint32_t>(PageIndex + 1);
++    return Memory + Slot * SizePerPage;
++  }
++};
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index be69837..3ca383a 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: MIT
++#include <cstdlib>
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/SharedCodeBufferManager.h"
+ 
+@@ -19,8 +20,16 @@ namespace FEXCore::CPU {
+ // compiles them again (Conker filled 16 MiB in its first level: a 177 ms
+ // frame); a guest's code fits well under it, and untouched pages cost nothing.
+ #ifdef __SWITCH__
+-// SW2XBOX: 32 MiB of jitCreate memory to start; outgrowing it doubles, as upstream.
+-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 32;
++// SW2XBOX r206: the largest buffer from the start (128 MiB of jitCreate memory; the heap has ~6 GiB
++// free). Growing 32 -> 64 -> 128 cleared the whole cache twice (HL2: at ~50 s and, in the train
++// scene, at 143-181 s), each a recompile flood and 0.5-0.65 s hitches. SW2XBOX_JIT_MIB=32|64
++// starts smaller (doubling on, as upstream).
++static size_t InitialCodeSize() {
++  const char* E = getenv("SW2XBOX_JIT_MIB");
++  const long M = E ? strtol(E, nullptr, 10) : 128;
++  return (M == 32 || M == 64 ? static_cast<size_t>(M) : 128) << 20;
++}
++#define INITIAL_CODE_SIZE InitialCodeSize()   // read when the first buffer is made (after main set the env)
+ #else
+ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 64;
+ #endif
+@@ -99,6 +108,9 @@ fextl::shared_ptr<CodeBuffer> SharedCodeBufferManager::AllocateNew(size_t Size)
+   }
+ #endif
+ 
++#ifdef __SWITCH__
++  LogMan::Msg::IFmt("SW2XBOX: new JIT code buffer of {} MiB", Size >> 20);
++#endif
+   auto Buffer = fextl::make_shared<CodeBuffer>(Size, NameJITBuffers);
+ 
+   Latest = Buffer;
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+index 0ba0218..a39b564 100644
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -33,6 +33,8 @@ public:
+   virtual void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) = 0;
+ 
+   virtual void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
++  // SW2XBOX: the guest bytes [Start, Start + Length) of a block just translated (for SMC by line).
++  virtual void MarkGuestCodeBytes(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+   virtual void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+   virtual void MarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+   virtual void UnmarkOvercommitRange(uint64_t Start, uint64_t Length) {}
+diff --git a/FEXCore/include/FEXCore/Utils/SHMStats.h b/FEXCore/include/FEXCore/Utils/SHMStats.h
+index c5844fe..ca7f5cd 100644
+--- a/FEXCore/include/FEXCore/Utils/SHMStats.h
++++ b/FEXCore/include/FEXCore/Utils/SHMStats.h
+@@ -1,5 +1,10 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
++#ifdef __SWITCH__  /* SW2XBOX: Horizon lets apps read only the physical counter */
++#define FEX_SW2_CNT "CNTPCT_EL0"
++#else
++#define FEX_SW2_CNT "CNTVCT_EL0"
++#endif
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+@@ -19,7 +24,7 @@ static inline uint64_t GetCycleCounter() {
+   uint64_t Result {};
+   __asm volatile(R"(
+       isb;
+-      mrs %[Res], CNTVCT_EL0;
++      mrs %[Res], )" FEX_SW2_CNT R"(;
+     )"
+                  : [Res] "=r"(Result));
+   return Result;
+diff --git a/FEXCore/include/FEXCore/Utils/SpinWaitLock.h b/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
+index af59a6e..2ebed29 100644
+--- a/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
++++ b/FEXCore/include/FEXCore/Utils/SpinWaitLock.h
+@@ -1,5 +1,10 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
++#ifdef __SWITCH__  /* SW2XBOX: Horizon lets apps read only the physical counter */
++#define FEX_SW2_CNT "CNTPCT_EL0"
++#else
++#define FEX_SW2_CNT "CNTVCT_EL0"
++#endif
+ 
+ #include <atomic>
+ #include <chrono>
+@@ -60,7 +65,7 @@ static inline uint64_t GetCycleCounter() {
+   uint64_t Result {};
+   __asm volatile(R"(
+       isb;
+-      mrs %[Res], CNTVCT_EL0;
++      mrs %[Res], )" FEX_SW2_CNT R"(;
+     )"
+                  : [Res] "=r"(Result));
+   return Result;

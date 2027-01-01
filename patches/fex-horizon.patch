@@ -1,0 +1,2127 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index f486fe2..80917f5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -61,6 +61,10 @@ if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+   message(FATAL_ERROR "Unsupported pointer size ${CMAKE_SIZEOF_VOID_P}."
+     " FEX only supports 64-bit (8-byte pointer) systems."
+     " If you believe this is in error, file an issue.")
++elseif (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
++  # Horizon (Switch / Switch 2, devkitA64 + libnx/libounce): FEXCore library targets only.
++  set(FEX_HORIZON TRUE)
++  message(STATUS "Building FEXCore for Horizon (NintendoSwitch)")
+ elseif (NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
+   message(FATAL_ERROR "Unsupported system type ${CMAKE_SYSTEM_NAME}."
+     " FEX only supports Linux, Android and Windows."
+@@ -69,7 +73,11 @@ endif()
+ 
+ ## Compiler Checks ##
+ # GCC and MSVC are unsupported
+-if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
++if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND FEX_HORIZON)
++  # devkitA64 only ships GCC. Without clang, preserve_all is unavailable and FEX
++  # takes its FEX_HAS_PRESERVE_ALL_ATTR=0 path.
++  message(STATUS "GCC ${CMAKE_CXX_COMPILER_VERSION} (Horizon build)")
++elseif (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+   message(FATAL_ERROR "FEX doesn't support GCC! Use Clang instead.")
+ elseif (MSVC)
+   message(FATAL_ERROR "FEX doesn't support MSVC! Use Clang on MinGW instead.")
+@@ -503,8 +511,8 @@ if (NOT TUNE_ARCH STREQUAL "generic")
+   else()
+     message(FATAL_ERROR "Trying to compile arch type '${TUNE_ARCH_STRING}' but the compiler doesn't support this")
+   endif()
+-elseif(ARCHITECTURE_arm64)
+-  # Need to always append crc
++elseif(ARCHITECTURE_arm64 AND NOT FEX_HORIZON)
++  # Need to always append crc (Horizon: the toolchain's -mcpu already has it)
+   check_cxx_compiler_flag("-march=armv8-a+crc" COMPILER_SUPPORTS_ARCH_TYPE)
+   list(APPEND FEX_TUNE_COMPILE_FLAGS "-march=armv8-a+crc")
+ endif()
+@@ -631,6 +639,11 @@ add_subdirectory(FEXHeaderUtils/)
+ add_subdirectory(CodeEmitter/)
+ add_subdirectory(FEXCore/)
+ 
++if (FEX_HORIZON)
++  # Horizon: no Linux front end, binfmt, AppConfig or data files.
++  return()
++endif()
++
+ if (ARCHITECTURE_arm64 AND NOT MINGW AND NOT BUILD_STEAM_SUPPORT)
+   # Binfmt_misc files must be installed prior to Source/ installs
+   add_subdirectory(Data/binfmts/)
+diff --git a/CodeEmitter/CodeEmitter/Buffer.h b/CodeEmitter/CodeEmitter/Buffer.h
+index 602eeb6..cf5d6bd 100644
+--- a/CodeEmitter/CodeEmitter/Buffer.h
++++ b/CodeEmitter/CodeEmitter/Buffer.h
+@@ -5,6 +5,13 @@
+ #include <cstring>
+ #include <type_traits>
+ 
++#ifdef __SWITCH__
++// Horizon (Switch / Switch 2): JIT memory has separate writable (RW) and executable (RX)
++// views. Defined in FEXCore/Source/Interface/Core/HorizonCodeBuffer.cpp: publishes
++// [Begin, Begin + Length) of an RX range so it can run (no-op for non-JIT memory).
++extern "C" void FEXHorizonPublishCode(void* Begin, std::size_t Length);
++#endif
++
+ namespace ARMEmitter {
+ class Buffer {
+ public:
+@@ -20,12 +27,24 @@ public:
+     BufferBase = Base;
+     CurrentOffset = BufferBase;
+     Size = BaseSize;
++    WriteDelta = 0;
++  }
++
++  // SW2XBOX: the buffer is addressed by its executable (RX) addresses, but bytes are
++  // written at address + Delta (the RW view). Zero for ordinary memory. SetBuffer resets it.
++  void SetWriteDelta(int64_t Delta) {
++    WriteDelta = Delta;
++  }
++
++  template<typename T>
++  T* WritePtr(T* Address) const {
++    return reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(Address) + WriteDelta);
+   }
+ 
+   template<typename T>
+   requires (std::is_trivially_copyable_v<T>)
+   void dcn(const T& Data) {
+-    std::memcpy(CurrentOffset, &Data, sizeof(Data));
++    std::memcpy(WritePtr(CurrentOffset), &Data, sizeof(Data));
+     CurrentOffset += sizeof(Data);
+   }
+   void dc8(uint8_t Data) {
+@@ -43,7 +62,7 @@ public:
+ 
+   void EmitString(const char* String) {
+     const auto StringLength = strlen(String);
+-    memcpy(CurrentOffset, String, StringLength);
++    memcpy(WritePtr(CurrentOffset), String, StringLength);
+     CurrentOffset += StringLength;
+   }
+ 
+@@ -53,7 +72,7 @@ public:
+     if (!CurrentAlignment) {
+       return;
+     }
+-    std::memset(CurrentOffset, 0, Size - CurrentAlignment);
++    std::memset(WritePtr(CurrentOffset), 0, Size - CurrentAlignment);
+     CurrentOffset += Size - CurrentAlignment;
+   }
+ 
+@@ -63,7 +82,13 @@ public:
+   }
+ 
+   static void ClearICache(void* Begin, std::size_t Length) {
++#ifdef __SWITCH__
++    // Publishes the range from the RW view to the RX view (kaiHEN), which also
++    // invalidates the instruction cache for it.
++    FEXHorizonPublishCode(Begin, Length);
++#else
+     __builtin___clear_cache(static_cast<char*>(Begin), static_cast<char*>(Begin) + Length);
++#endif
+   }
+ 
+   size_t GetCursorOffset() const {
+@@ -96,5 +121,6 @@ protected:
+   uint8_t* BufferBase;
+   uint8_t* CurrentOffset;
+   uint64_t Size;
++  int64_t WriteDelta {};
+ };
+ } // namespace ARMEmitter
+diff --git a/CodeEmitter/CodeEmitter/Emitter.h b/CodeEmitter/CodeEmitter/Emitter.h
+index 001adcb..4d84fd2 100644
+--- a/CodeEmitter/CodeEmitter/Emitter.h
++++ b/CodeEmitter/CodeEmitter/Emitter.h
+@@ -668,10 +668,10 @@ public:
+       }
+       uint32_t InstMask = 0b11 << 29 | 0b1111'1111'1111'1111'111 << 5;
+       uint32_t Offset = static_cast<uint32_t>(Imm) & 0x3F'FFFF;
+-      uint32_t Inst = *Instruction & ~InstMask;
++      uint32_t Inst = *WritePtr(Instruction) & ~InstMask;
+       Inst |= (Offset & 0b11) << 29;
+       Inst |= (Offset >> 2) << 5;
+-      *Instruction = Inst;
++      *WritePtr(Instruction) = Inst;
+       break;
+     }
+     case ForwardLabel::InstType::ADRP: {
+@@ -686,10 +686,10 @@ public:
+       Imm >>= 12;
+       uint32_t InstMask = 0b11 << 29 | 0b1111'1111'1111'1111'111 << 5;
+       uint32_t Offset = static_cast<uint32_t>(Imm) & 0x3F'FFFF;
+-      uint32_t Inst = *Instruction & ~InstMask;
++      uint32_t Inst = *WritePtr(Instruction) & ~InstMask;
+       Inst |= (Offset & 0b11) << 29;
+       Inst |= (Offset >> 2) << 5;
+-      *Instruction = Inst;
++      *WritePtr(Instruction) = Inst;
+       break;
+     }
+     case ForwardLabel::InstType::B: {
+@@ -702,9 +702,9 @@ public:
+       Imm >>= 2;
+       uint32_t InstMask = 0x3FF'FFFF;
+       uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
+-      uint32_t Inst = *Instruction & ~InstMask;
++      uint32_t Inst = *WritePtr(Instruction) & ~InstMask;
+       Inst |= Offset;
+-      *Instruction = Inst;
++      *WritePtr(Instruction) = Inst;
+ 
+       break;
+     }
+@@ -718,9 +718,9 @@ public:
+       Imm >>= 2;
+       uint32_t InstMask = 0x3FFF;
+       uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
+-      uint32_t Inst = *Instruction & ~(InstMask << 5);
++      uint32_t Inst = *WritePtr(Instruction) & ~(InstMask << 5);
+       Inst |= Offset << 5;
+-      *Instruction = Inst;
++      *WritePtr(Instruction) = Inst;
+ 
+       break;
+     }
+@@ -735,9 +735,9 @@ public:
+       Imm >>= 2;
+       uint32_t InstMask = 0x7'FFFF;
+       uint32_t Offset = static_cast<uint32_t>(Imm) & InstMask;
+-      uint32_t Inst = *Instruction & ~(InstMask << 5);
++      uint32_t Inst = *WritePtr(Instruction) & ~(InstMask << 5);
+       Inst |= Offset << 5;
+-      *Instruction = Inst;
++      *WritePtr(Instruction) = Inst;
+       break;
+     }
+     case ForwardLabel::InstType::LONG_ADDRESS_GEN: {
+@@ -752,7 +752,7 @@ public:
+ 
+       // We encoded the destination register in to the first instruction space.
+       // Read it back.
+-      ARMEmitter::Register DestReg(Instructions[0]);
++      ARMEmitter::Register DestReg(WritePtr(Instructions)[0]);
+ 
+       if (IsADRRange(ImmInstThree)) {
+         // If within ADR range from the third instruction, then we can emit NOP+NOP+ADR
+diff --git a/External/rpmalloc/rpmalloc/rpmalloc.c b/External/rpmalloc/rpmalloc/rpmalloc.c
+index edc3ed7..2c1c308 100644
+--- a/External/rpmalloc/rpmalloc/rpmalloc.c
++++ b/External/rpmalloc/rpmalloc/rpmalloc.c
+@@ -66,7 +66,12 @@ static DWORD fls_key;
+ #endif
+ #endif
+ #if PLATFORM_POSIX
++#ifdef __SWITCH__
++// Horizon: mmap stand-in (heap-backed); FEX supplies its own memory_map hooks anyway.
++#include "../../../FEXCore/include/FEXCore/Utils/HorizonMem.h"
++#else
+ #include <sys/mman.h>
++#endif
+ #include <sched.h>
+ #include <unistd.h>
+ #include <pthread.h>
+@@ -2102,9 +2107,13 @@ rpmalloc_initialize(rpmalloc_interface_t* memory_interface) {
+ 	memset(&system_info, 0, sizeof(system_info));
+ 	GetSystemInfo(&system_info);
+ 	os_map_granularity = system_info.dwAllocationGranularity;
++#else
++#ifdef __SWITCH__
++	os_map_granularity = HORIZON_MEM_PAGE_SIZE; // no sysconf on Horizon
+ #else
+ 	os_map_granularity = (size_t)sysconf(_SC_PAGESIZE);
+ #endif
++#endif
+ 
+ #if PLATFORM_WINDOWS
+ 	os_page_size = system_info.dwPageSize;
+diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
+index dd8e4aa..a5152db 100644
+--- a/FEXCore/Source/CMakeLists.txt
++++ b/FEXCore/Source/CMakeLists.txt
+@@ -10,7 +10,13 @@ set(FEXCORE_BASE_SRCS
+   Utils/SpinWaitLock.cpp
+   Utils/WildcardMatcher.cpp)
+ 
+-if (NOT MINGW)
++if (FEX_HORIZON)
++  # 128-bit atomic helpers (no libatomic in devkitA64).
++  list(APPEND FEXCORE_BASE_SRCS Utils/HorizonAtomic16.cpp)
++endif()
++
++if (NOT MINGW AND NOT FEX_HORIZON)
++  # Horizon: the 64-bit guest allocator is Linux-only and only used for 64-bit guests.
+   list(APPEND FEXCORE_BASE_SRCS
+     Utils/Allocator/64BitAllocator.cpp)
+ endif()
+@@ -74,6 +80,10 @@ set(SRCS
+   Utils/WorkQueueThread.cpp
+   Utils/Profiler.cpp)
+ 
++if (FEX_HORIZON)
++  list(APPEND SRCS Interface/Core/HorizonCodeBuffer.cpp)
++endif()
++
+ if (ARCHITECTURE_arm64)
+   list(APPEND SRCS Utils/ArchHelpers/Arm64.cpp)
+ else()
+@@ -119,7 +129,9 @@ if (ENABLE_ZYDIS)
+   list(APPEND LIBS Zydis::Zydis)
+ endif()
+ 
+-if (NOT MINGW)
++if (FEX_HORIZON)
++  # No libdl on Horizon.
++elseif (NOT MINGW)
+   list(APPEND LIBS dl)
+ else()
+   list(APPEND LIBS synchronization)
+@@ -128,7 +140,8 @@ else()
+   endif()
+ endif()
+ 
+-if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
++if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT FEX_HORIZON)
++  # Horizon: devkitA64 has no libatomic; FEXCore/Source/Utils/HorizonAtomic16.cpp supplies the 16-byte helpers.
+   # GCC requires libatomic to use 128-bit atomics
+   list(APPEND LIBS atomic)
+ endif()
+@@ -294,9 +307,11 @@ endfunction()
+ 
+ AddObject(${PROJECT_NAME}_object)
+ AddLibrary(${PROJECT_NAME} STATIC)
++if (NOT FEX_HORIZON) # Static only on Horizon.
+ AddLibrary(${PROJECT_NAME}_shared SHARED)
++endif()
+ 
+-if (NOT MINGW AND NOT BUILD_STEAM_SUPPORT)
++if (NOT MINGW AND NOT BUILD_STEAM_SUPPORT AND NOT FEX_HORIZON)
+   install(TARGETS ${PROJECT_NAME}_shared LIBRARY
+     DESTINATION ${CMAKE_INSTALL_LIBDIR}
+     COMPONENT Libraries)
+@@ -323,4 +338,6 @@ if (NOT MINGW)
+ endif()
+ 
+ # The shared library should always link enabled jemalloc libraries
++if (NOT FEX_HORIZON)
+ target_link_libraries(${PROJECT_NAME}_shared PRIVATE JemallocLibs)
++endif()
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 2706d81..ff56ec1 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -473,9 +473,37 @@ public:
+ 
+   // haku: host address of guest address 0 (32-bit guests), or 0 when guest addresses are host addresses.
+   uint64_t GuestMemoryBase = 0;
++  // SW2XBOX: see Context::SetGuestPageTable. When set, REG_MEMBASE holds the table.
++  const uint64_t* GuestPageTable = nullptr;
++  void SetGuestPageTable(const uint64_t* Table) override {
++    GuestPageTable = Table;
++  }
++  GuestSlowMemHandlerFn SlowMemHandler = nullptr;
++  void* SlowMemOpaque = nullptr;
++  void SetGuestSlowMemHandler(GuestSlowMemHandlerFn Handler, void* Opaque) override {
++    SlowMemHandler = Handler;
++    SlowMemOpaque = Opaque;
++  }
++  uint32_t CallRetRingLog2 = 0;
++  void SetCallRetRing(uint32_t SizeLog2) override {
++    CallRetRingLog2 = SizeLog2;
++  }
++  // The bytes of the call-return stack from Thread->CallRetStackBase: the ring's, when there
++  // is one (zeroing CALLRET_STACK_SIZE there would clear 4 MiB of whatever follows it).
++  size_t CallRetStackBytes() const {
++    return CallRetRingLog2 ? size_t {1} << CallRetRingLog2 : FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
++  }
++  // What the JIT's REG_MEMBASE holds: the page table, else the flat base.
++  uint64_t MemBaseRegValue() const {
++    return GuestPageTable ? reinterpret_cast<uint64_t>(GuestPageTable) : GuestMemoryBase;
++  }
+ 
+   template<typename T = uint8_t>
+   T* GuestToHost(uint64_t GuestAddr) const {
++    if (GuestPageTable) {
++      const uint32_t A = static_cast<uint32_t>(GuestAddr);
++      return reinterpret_cast<T*>((GuestPageTable[A >> 12] & ~(1ull << 63)) + A);
++    }
+     return reinterpret_cast<T*>(GuestMemoryBase ? GuestMemoryBase + static_cast<uint32_t>(GuestAddr) : GuestAddr);
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index fca388b..c500c3c 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -404,6 +404,13 @@ Arm64Emitter::Arm64Emitter(FEXCore::Context::ContextImpl* ctx, void* EmissionPtr
+       static_assert(x32::RA[x32::RA.size() - 2] == ARMEmitter::Reg::r24 && x32::RA[x32::RA.size() - 1] == ARMEmitter::Reg::r19);
+       static_assert(x32::RAPairs <= x32::RA.size() - 2);
+       GeneralRegisters = GeneralRegisters.first(x32::RA.size() - 2);
++      if (EmitterCTX->GuestPageTable) {
++        // SW2XBOX: r30 too: it holds a folded guest address (REG_PTADDR) and the slow path's
++        // blr clobbers it.
++        static_assert(x32::RA[x32::RA.size() - 3] == ARMEmitter::Reg::r30);
++        static_assert(x32::RAPairs <= x32::RA.size() - 3);
++        GeneralRegisters = GeneralRegisters.first(x32::RA.size() - 3);
++      }
+     }
+ #endif
+ 
+@@ -583,6 +590,31 @@ void Arm64Emitter::LoadConstant(ARMEmitter::Size s, ARMEmitter::Register Reg, ui
+   }
+ }
+ 
++void Arm64Emitter::CallRetRingWrap() {
++    if (const uint32_t Log2 = EmitterCTX->CallRetRingLog2) {
++      orr(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, uint64_t {1} << Log2);
++      and_(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, ~(uint64_t {2} << Log2));
++    }
++  }
++void Arm64Emitter::CallRetPush(ARMEmitter::XRegister A, ARMEmitter::XRegister B) {
++    if (EmitterCTX->CallRetRingLog2) {
++      sub(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++      CallRetRingWrap();
++      stp<ARMEmitter::IndexType::OFFSET>(A, B, REG_CALLRET_SP, 0);
++    } else {
++      stp<ARMEmitter::IndexType::PRE>(A, B, REG_CALLRET_SP, -0x10);
++    }
++  }
++void Arm64Emitter::CallRetPop(ARMEmitter::XRegister A, ARMEmitter::XRegister B) {
++    if (EmitterCTX->CallRetRingLog2) {
++      ldp<ARMEmitter::IndexType::OFFSET>(A, B, REG_CALLRET_SP, 0);
++      add(ARMEmitter::Size::i64Bit, REG_CALLRET_SP, REG_CALLRET_SP, 0x10);
++      CallRetRingWrap();
++    } else {
++      ldp<ARMEmitter::IndexType::POST>(A, B, REG_CALLRET_SP, 0x10);
++    }
++  }
++
+ void Arm64Emitter::PushCalleeSavedRegisters() {
+   // We need to save pairs of registers
+   // We save r19-r30
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+index b263035..787a296 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -203,6 +203,13 @@ protected:
+   size_t PushDynamicRegs(ARMEmitter::Register TmpReg);
+   void PopDynamicRegs();
+ 
++  // SW2XBOX: call-return stack pushes and pops. With Context::SetCallRetRing the stack
++  // pointer stays inside [base + size, base + 2 * size) (base aligned to 4 * size): no guard
++  // pages are needed, an unbalanced guest just overwrites the oldest entries.
++  void CallRetRingWrap();
++  void CallRetPush(ARMEmitter::XRegister A, ARMEmitter::XRegister B);
++  void CallRetPop(ARMEmitter::XRegister A, ARMEmitter::XRegister B);
++
+   void PushCalleeSavedRegisters();
+   void PopCalleeSavedRegisters();
+ 
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+index 4cc97f0..f79c158 100644
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -837,9 +837,10 @@ bool CodeCache::EnableLoadedSection(Core::InternalThreadState* Thread, MappedCod
+     }
+   }
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__SWITCH__)
+   if (!EnableLazyCodeCaching || EnableCodeCacheValidation) {
+ #else
++  // Horizon: no fault handler for lazy population, so always finalize eagerly.
+   // TODO: Implement lazy mapping on Windows
+   if (true) {
+ #endif
+@@ -943,7 +944,18 @@ void CodeCache::FinalizeCodePages(MappedCodeCacheFile& Code, std::span<std::byte
+ 
+   FEXCORE_PROFILE_SCOPED("FinalizeCodePages");
+ 
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++  // Horizon: no mremap. Copy and relocate in place.
++  // TODO(horizon): CodeBuffer here comes from Allocator::mmap (heap, not executable). Loading a
++  // code cache needs the buffer to come from HorizonAllocCodeBuffer's RW/RX views; keep the
++  // code cache disabled until then.
++  memcpy(Code.CodeBuffer.data() + StartOffset, Code.CodeBufferInFile.data() + StartOffset, Size);
++  for (size_t i = StartPage; i < EndPage; ++i) {
++    auto PageRelocations = SpanPageRelocations(Code, i);
++    (void)ApplyCodeRelocations(Code.GuestBase, Code.CodeBuffer, PageRelocations, false);
++    Code.LoadedPages[i] = true;
++  }
++#elif !defined(_WIN32)
+   // Atomicity is critical when making the finalized code data visible.
+   // We ensure this by remapping a temporary buffer onto the PROT_NONE
+   // placeholder page in CodeBuffer. Some constraints to keep in mind are:
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 594a284..8ea4aff 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -358,6 +358,14 @@ bool ContextImpl::InitCore() {
+     return false;
+   }
+ 
++#ifdef __SWITCH__
++  // Horizon: the code cache's buffers aren't JIT memory and there is no lazy fault path.
++  if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP() || FEXCore::Config::Get_DISKCACHE()) {
++    LogMan::Msg::EFmt("Code caching and the disk cache are not supported on Horizon");
++    return false;
++  }
++#endif
++
+   if (CodeCache.IsGeneratingCache || FEXCore::Config::Get_ENABLECODECACHINGWIP()) {
+     // Start with a larger code buffer to avoid resizes that would discard code
+     StartMaximalCodeBuffer();
+@@ -510,7 +518,7 @@ void ContextImpl::ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, boo
+     auto lk = Thread->LookupCache->AcquireWriteLock();
+     Thread->LookupCache->ClearCache(lk);
+   }
+-  Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++  Allocator::VirtualDontNeed(Thread->CallRetStackBase, CallRetStackBytes());
+ }
+ 
+ static void IRDumper(FEXCore::Core::InternalThreadState* Thread, IR::IREmitter* IREmitter, uint64_t GuestRIP) {
+@@ -662,7 +670,11 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         }
+ 
+         if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
+-          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
++          // SW2XBOX: with a guest memory base or page table the guest address is not a host pointer.
++          // (An instruction straddling two guest pages that aren't host-contiguous is still read
++          // from the first page's host address, here, in the decoder and in ValidateCode.)
++          auto ExistingCodePtr = GuestMemoryBase ? GuestToHost<uint8_t>(Block.Entry + BlockInstructionsLength) :
++                                                   reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+ 
+           auto Value = FEXCore::Utils::crc32(ExistingCodePtr, DecodedInfo->InstSize);
+@@ -1105,7 +1117,7 @@ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadS
+     FEXCORE_PROFILE_SCOPED("InvalidateCallRet");
+ 
+     // This may cause access violations in the thread on Windows as zeroing is not atomic, this is handled by the frontend
+-    Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Allocator::VirtualDontNeed(Thread->CallRetStackBase, CallRetStackBytes());
+   }
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 009ebf3..9ac11db 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -28,6 +28,15 @@
+ #include <bit>
+ #include <cstring>
+ 
++#ifdef __SWITCH__
++#include "Interface/Core/HorizonCodeBuffer.h"
++#define FEX_DISPATCHER_CODE_ALLOC(Size) HorizonAllocCodeBuffer(Size).rx // writes go through SetWriteDelta
++#define FEX_DISPATCHER_CODE_FREE(Ptr, Size) HorizonFreeCodeBuffer(Ptr, Size)
++#else
++#define FEX_DISPATCHER_CODE_ALLOC(Size) FEXCore::Allocator::VirtualAlloc(Size, true)
++#define FEX_DISPATCHER_CODE_FREE(Ptr, Size) FEXCore::Allocator::VirtualFree(Ptr, Size)
++#endif
++
+ namespace FEXCore::CPU {
+ 
+ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuStateFrame* Frame) {
+@@ -37,8 +46,12 @@ static void SleepThread(FEXCore::Context::ContextImpl* CTX, FEXCore::Core::CpuSt
+ constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
+ 
+ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+-  : Arm64Emitter(ctx, FEXCore::Allocator::VirtualAlloc(MAX_DISPATCHER_CODE_SIZE, true), MAX_DISPATCHER_CODE_SIZE)
++  : Arm64Emitter(ctx, FEX_DISPATCHER_CODE_ALLOC(MAX_DISPATCHER_CODE_SIZE), MAX_DISPATCHER_CODE_SIZE)
+   , CTX {ctx} {
++#ifdef __SWITCH__
++  LOGMAN_THROW_A_FMT(GetBufferBase() != nullptr, "Couldn't allocate dispatcher code buffer");
++  SetWriteDelta(HorizonCodeRWDelta(GetBufferBase()));
++#endif
+   EmitDispatcher();
+ 
+   FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(GetBufferBase()), MAX_DISPATCHER_CODE_SIZE);
+@@ -47,7 +60,7 @@ Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
+ Dispatcher::~Dispatcher() {
+   auto BufferSize = GetBufferSize();
+   if (BufferSize) {
+-    FEXCore::Allocator::VirtualFree(GetBufferBase(), BufferSize);
++    FEX_DISPATCHER_CODE_FREE(GetBufferBase(), BufferSize);
+   }
+ }
+ 
+@@ -83,7 +96,7 @@ void Dispatcher::EmitDispatcher() {
+ #ifndef ARCHITECTURE_arm64ec
+   if (CTX->GuestMemoryBase) {
+     // After PushCalleeSavedRegisters, which uses x19 as scratch.
+-    LoadConstant(ARMEmitter::Size::i64Bit, REG_MEMBASE, CTX->GuestMemoryBase);
++    LoadConstant(ARMEmitter::Size::i64Bit, REG_MEMBASE, CTX->MemBaseRegValue());
+   }
+ #endif
+ 
+@@ -493,7 +506,7 @@ void Dispatcher::EmitDispatcher() {
+     mov(STATE, ARMEmitter::XReg::x0);
+ #ifndef ARCHITECTURE_arm64ec
+     if (CTX->GuestMemoryBase) {
+-      LoadConstant(ARMEmitter::Size::i64Bit, REG_MEMBASE, CTX->GuestMemoryBase);
++      LoadConstant(ARMEmitter::Size::i64Bit, REG_MEMBASE, CTX->MemBaseRegValue());
+     }
+ #endif
+ 
+@@ -527,7 +540,7 @@ void Dispatcher::EmitDispatcher() {
+ 
+     // load static regs
+     FillStaticRegs();
+-    stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++    CallRetPush(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr);
+ 
+     // Now go back to the regular dispatcher loop
+     (void)b(&LoopTop);
+@@ -670,6 +683,62 @@ void Dispatcher::EmitDispatcher() {
+     }
+   }
+ 
++  ARMEmitter::ForwardLabel l_SlowMemFn;
++  ARMEmitter::ForwardLabel l_SlowMemOpaque;
++  if (CTX->GuestPageTable) {
++    // SW2XBOX: the page table's slow path. Entered by blr from a block (r30 is not allocated
++    // in page-table mode) with Frame->SlowMemAddr set. Every host register is saved on the
++    // stack in the layout Context::SetGuestSlowMemHandler gives: x0-x30, NZCV, v0-v31.
++    GuestSlowMemStub = GetCursorAddress<uint64_t>();
++    constexpr uint32_t GPRArea = 32 * 8;
++    constexpr uint32_t Frame = GPRArea + 32 * 16;
++    sub(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, Frame);
++    for (uint32_t i = 0; i < 30; i += 2) {
++      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, i * 8);
++    }
++    mrs(ARMEmitter::Reg::r0, ARMEmitter::SystemRegister::NZCV);
++    stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x30, ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, 30 * 8);
++    for (uint32_t i = 0; i < 32; i += 2) {
++      stp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp, GPRArea + i * 16);
++    }
++    ldr(ARMEmitter::XReg::x0, &l_SlowMemOpaque);
++    mov(ARMEmitter::XReg::x1, STATE);
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::rsp, 0);
++    mov(ARMEmitter::XReg::x3, ARMEmitter::XReg::x30);
++    ldr(ARMEmitter::XReg::x4, &l_SlowMemFn);
++    blr(ARMEmitter::Reg::r4);
++    ARMEmitter::ForwardLabel l_SlowMemStop;
++    (void)cbz(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, &l_SlowMemStop);
++    str(ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, 30 * 8);
++
++    auto Restore = [this]() {
++      for (uint32_t i = 0; i < 32; i += 2) {
++        ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::QRegister(i), ARMEmitter::QRegister(i + 1), ARMEmitter::Reg::rsp, GPRArea + i * 16);
++      }
++      ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XReg::x30, ARMEmitter::XReg::x0, ARMEmitter::Reg::rsp, 30 * 8);
++      msr(ARMEmitter::SystemRegister::NZCV, ARMEmitter::Reg::r0);
++      for (uint32_t i = 0; i < 30; i += 2) {
++        ldp<ARMEmitter::IndexType::OFFSET>(ARMEmitter::XRegister(i), ARMEmitter::XRegister(i + 1), ARMEmitter::Reg::rsp, i * 8);
++      }
++      add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::rsp, Frame);
++    };
++    Restore();
++    br(ARMEmitter::Reg::r30);
++
++    // Stop: the guest's registers back in place, spilled to the frame, out of the dispatcher.
++    (void)Bind(&l_SlowMemStop);
++    Restore();
++    SpillStaticRegs(TMP1);
++    ldr(ARMEmitter::XReg::x0, STATE_PTR(CpuStateFrame, ReturningStackLocation));
++    add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, ARMEmitter::Reg::r0, 0);
++    PopCalleeSavedRegisters();
++    ret();
++  }
++
++  (void)Bind(&l_SlowMemFn);
++  dc64(reinterpret_cast<uint64_t>(CTX->SlowMemHandler));
++  (void)Bind(&l_SlowMemOpaque);
++  dc64(reinterpret_cast<uint64_t>(CTX->SlowMemOpaque));
+   (void)Bind(&l_CTX);
+   dc64(reinterpret_cast<uintptr_t>(CTX));
+   (void)Bind(&l_Sleep);
+@@ -2698,6 +2767,7 @@ void Dispatcher::InitThreadPointers(FEXCore::Core::InternalThreadState* Thread)
+     auto& Ptrs = Thread->CurrentFrame->Pointers;
+ 
+     Ptrs.DispatcherLoopTop = AbsoluteLoopTopAddress;
++    Ptrs.GuestSlowMemStub = GuestSlowMemStub;
+     Ptrs.DispatcherLoopTopFillSRA = AbsoluteLoopTopAddressFillSRA;
+     Ptrs.DispatcherLoopTopEnterEC = AbsoluteLoopTopAddressEnterEC;
+     Ptrs.DispatcherLoopTopEnterECFillSRA = AbsoluteLoopTopAddressEnterECFillSRA;
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+index 9df667e..995fde3 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h
+@@ -89,6 +89,7 @@ private:
+   uint64_t GuestSignal_SIGILL {};
+   uint64_t GuestSignal_SIGTRAP {};
+   uint64_t GuestSignal_SIGSEGV {};
++  uint64_t GuestSlowMemStub {};
+ 
+   uint64_t PauseReturnInstruction {};
+   std::array<uint64_t, FallbackABI::FABI_UNKNOWN> ABIPointers {};
+diff --git a/FEXCore/Source/Interface/Core/HorizonCodeBuffer.cpp b/FEXCore/Source/Interface/Core/HorizonCodeBuffer.cpp
+new file mode 100644
+index 0000000..2eea31c
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/HorizonCodeBuffer.cpp
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: MIT
++#ifdef __SWITCH__
++#include "Interface/Core/HorizonCodeBuffer.h"
++
++#include <FEXCore/Utils/LogManager.h>
++
++#include <array>
++#include <atomic>
++#include <cstring>
++#include <mutex>
++
++#include <kaihen.h> // includes <switch.h>; libkaihen provides kaihenJitPublishRanges
++
++namespace FEXCore::CPU {
++namespace {
++  constexpr size_t PAGE = 0x1000;
++  constexpr size_t MAX_MAPPINGS = 16;
++
++  struct Mapping {
++    Jit J;
++    uintptr_t RX;
++    uintptr_t RW;
++    size_t Size;
++    bool Used;
++  };
++
++  std::mutex MappingsLock;
++  std::array<Mapping, MAX_MAPPINGS> Mappings {};
++  // Lock-free readers: a slot's fields are written before Used is published with release.
++  std::array<std::atomic<bool>, MAX_MAPPINGS> SlotLive {};
++
++  const Mapping* Find(uintptr_t Addr) {
++    for (size_t i = 0; i < MAX_MAPPINGS; ++i) {
++      if (SlotLive[i].load(std::memory_order_acquire)) {
++        const auto& M = Mappings[i];
++        if (Addr >= M.RX && Addr < M.RX + M.Size) {
++          return &M;
++        }
++      }
++    }
++    return nullptr;
++  }
++} // namespace
++
++HorizonCodeBufferViews HorizonAllocCodeBuffer(size_t Size) {
++  Size = (Size + PAGE - 1) & ~(PAGE - 1);
++  std::scoped_lock lk(MappingsLock);
++  size_t Slot = MAX_MAPPINGS;
++  for (size_t i = 0; i < MAX_MAPPINGS; ++i) {
++    if (!Mappings[i].Used) {
++      Slot = i;
++      break;
++    }
++  }
++  if (Slot == MAX_MAPPINGS) {
++    LogMan::Msg::EFmt("HorizonAllocCodeBuffer: no free mapping slot ({} in use)", MAX_MAPPINGS);
++    return {nullptr, nullptr};
++  }
++
++  Mapping& M = Mappings[Slot];
++  Result rc = jitCreate(&M.J, Size);
++  if (R_FAILED(rc)) {
++    LogMan::Msg::EFmt("HorizonAllocCodeBuffer: jitCreate({:#x}) failed: {:#x}", Size, rc);
++    return {nullptr, nullptr};
++  }
++  // As in OunceSX2's HostSys: transition once, then write rw and publish ranges.
++  rc = jitTransitionToExecutable(&M.J);
++  if (R_FAILED(rc)) {
++    LogMan::Msg::EFmt("HorizonAllocCodeBuffer: jitTransitionToExecutable failed: {:#x}", rc);
++    jitClose(&M.J);
++    return {nullptr, nullptr};
++  }
++  M.RX = reinterpret_cast<uintptr_t>(jitGetRxAddr(&M.J));
++  M.RW = reinterpret_cast<uintptr_t>(jitGetRwAddr(&M.J));
++  M.Size = Size;
++  M.Used = true;
++  SlotLive[Slot].store(true, std::memory_order_release);
++  LogMan::Msg::IFmt("HorizonAllocCodeBuffer: {} KiB, rw {:#x} rx {:#x}", Size >> 10, M.RW, M.RX);
++  return {reinterpret_cast<void*>(M.RW), reinterpret_cast<void*>(M.RX)};
++}
++
++void HorizonFreeCodeBuffer(void* RX, size_t) {
++  std::scoped_lock lk(MappingsLock);
++  for (size_t i = 0; i < MAX_MAPPINGS; ++i) {
++    auto& M = Mappings[i];
++    if (M.Used && M.RX == reinterpret_cast<uintptr_t>(RX)) {
++      SlotLive[i].store(false, std::memory_order_release);
++      const Result rc = jitClose(&M.J);
++      if (R_FAILED(rc)) {
++        LogMan::Msg::EFmt("HorizonFreeCodeBuffer: jitClose failed: {:#x}", rc);
++      }
++      M = {};
++      return;
++    }
++  }
++  LogMan::Msg::EFmt("HorizonFreeCodeBuffer: {} is not a JIT buffer", RX);
++}
++
++int64_t HorizonCodeRWDelta(const void* RX) {
++  const auto* M = Find(reinterpret_cast<uintptr_t>(RX));
++  return M ? static_cast<int64_t>(M->RW - M->RX) : 0;
++}
++} // namespace FEXCore::CPU
++
++extern "C" void FEXHorizonPublishCode(void* Begin, std::size_t Length) {
++  using namespace FEXCore::CPU;
++  if (Length == 0) {
++    return;
++  }
++  const auto Addr = reinterpret_cast<uintptr_t>(Begin);
++  const auto* M = Find(Addr);
++  if (!M) {
++    // Not JIT memory (e.g. the JIT's temporary compile buffer): nothing runs from it.
++    return;
++  }
++  if (Addr + Length > M->RX + M->Size) {
++    LogMan::Msg::EFmt("FEXHorizonPublishCode: {:#x}+{:#x} runs past its JIT buffer", Addr, Length);
++    return;
++  }
++  const KaihenJitRange Range {Addr - M->RX, Length};
++  const Result rc = kaihenJitPublishRanges(const_cast<Jit*>(&M->J), &Range, 1);
++  if (R_FAILED(rc)) {
++    LogMan::Msg::EFmt("FEXHorizonPublishCode: kaihenJitPublishRanges({:#x}, {:#x}) failed: {:#x}", Range.offset, Length, rc);
++  }
++}
++#endif
+diff --git a/FEXCore/Source/Interface/Core/HorizonCodeBuffer.h b/FEXCore/Source/Interface/Core/HorizonCodeBuffer.h
+new file mode 100644
+index 0000000..de924aa
+--- /dev/null
++++ b/FEXCore/Source/Interface/Core/HorizonCodeBuffer.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#ifdef __SWITCH__
++#include <cstddef>
++#include <cstdint>
++
++namespace FEXCore::CPU {
++// JIT code memory on Horizon (Switch / Switch 2) under kaiHEN.
++//
++// Horizon does not allow RWX pages. Each code buffer is a libnx Jit (jitCreate) seen through
++// two views at different addresses: rw, where bytes are written, and rx, where they run.
++// Under kaiHEN, writes to rw only reach rx when published (kaihenJitPublishRanges), which
++// also invalidates the instruction cache for the range.
++//
++// FEX works in rx addresses everywhere (entry points, branch targets, block links, lookup
++// cache). Only the places that store bytes translate to rw: the emitter's write delta
++// (ARMEmitter::Buffer::SetWriteDelta), HorizonCodeRW() at patch sites, and
++// ARMEmitter::Buffer::ClearICache, which publishes (FEXHorizonPublishCode).
++struct HorizonCodeBufferViews {
++  void* rw;
++  void* rx;
++};
++
++// Returns {nullptr, nullptr} on failure (logged). Size is rounded up to the page size.
++HorizonCodeBufferViews HorizonAllocCodeBuffer(size_t Size);
++// Takes the rx pointer HorizonAllocCodeBuffer returned.
++void HorizonFreeCodeBuffer(void* RX, size_t Size);
++// rw - rx for the JIT buffer holding RX, or 0 when RX isn't JIT memory.
++int64_t HorizonCodeRWDelta(const void* RX);
++
++template<typename T>
++T* HorizonCodeRW(T* RX) {
++  return reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(RX) + HorizonCodeRWDelta(RX));
++}
++} // namespace FEXCore::CPU
++
++extern "C" void FEXHorizonPublishCode(void* Begin, std::size_t Length);
++#endif
+diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+index 5c0e656..af2eccf 100644
+--- a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
++++ b/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h
+@@ -369,7 +369,7 @@ struct OpHandlers<IR::OP_F64SINCOS> {
+   FEXCORE_PRESERVE_ALL_ATTR static VectorScalarF64Pair handle(double src, FEXCore::Core::CpuStateFrame* Frame) {
+     FEXCORE_PROFILE_INSTANT_INCREMENT(Frame->Thread, AccumulatedFloatFallbackCount, 1);
+     double sin, cos;
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__SWITCH__)
+     sin = ::sin(src);
+     cos = ::cos(src);
+ #else
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index 82fa076..63d1ec8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -170,9 +170,9 @@ DEF_OP(ExitFunction) {
+           auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+           (void)adr(TMP1, &l_CallReturn);
+-          stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++          CallRetPush(CallReturnAddressReg, TMP1);
+         } else {
+-          stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++          CallRetPush(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr);
+         }
+       } else if (Op->Hint == IR::BranchHint::CheckTF) {
+         ARMEmitter::ForwardLabel TFUnset;
+@@ -197,7 +197,7 @@ DEF_OP(ExitFunction) {
+ 
+     if (Op->Hint == IR::BranchHint::Return) {
+       // First try to pop from the call-ret stack, otherwise follow the normal path (but ending in a ret)
+-      ldp<ARMEmitter::IndexType::POST>(TMP1, TMP2, REG_CALLRET_SP, 0x10);
++      CallRetPop(TMP1, TMP2);
+       sub(TMP1, TMP1, RipReg.X());
+       (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &SkipFullLookup);
+     }
+@@ -225,9 +225,9 @@ DEF_OP(ExitFunction) {
+         auto CallReturnAddressReg = GetReg(Op->CallReturnAddress).X();
+         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+         (void)adr(TMP1, &l_CallReturn);
+-        stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++        CallRetPush(CallReturnAddressReg, TMP1);
+       } else {
+-        stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
++        CallRetPush(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr);
+       }
+       blr(TMP2);
+       (void)Bind(&l_CallReturn);
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index d2f5849..960bd0e 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -11,6 +11,12 @@ desc: Main glue logic of the arm64 splatter backend
+ $end_info$
+ */
+ 
++#ifdef __SWITCH__
++#include "Interface/Core/HorizonCodeBuffer.h"
++#define FEX_CODE_RW(Ptr) FEXCore::CPU::HorizonCodeRW(Ptr)
++#else
++#define FEX_CODE_RW(Ptr) (Ptr)
++#endif
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/LookupCache.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+@@ -546,7 +552,7 @@ static void DirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record,
+     BranchEmit.b(BranchOffset);
+   }
+ 
+-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++  std::atomic_ref<uint32_t>(*FEX_CODE_RW(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
+   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+ }
+ 
+@@ -557,7 +563,7 @@ static void IndirectBlockDelinker(FEXCore::Context::ExitFunctionLinkData* Record
+   // Restore branch +2 instructions to jump to the linker block
+   BranchEmit.b(0x2);
+ 
+-  std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(BranchInst, std::memory_order::relaxed);
++  std::atomic_ref<uint32_t>(*FEX_CODE_RW(reinterpret_cast<uint32_t*>(JumpThunkStartAddress))).store(BranchInst, std::memory_order::relaxed);
+   ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+ 
+   // No need to reset HostCode here as the exit linker pointer is stored separately, and if the block is relinked it will be updated.
+@@ -624,12 +630,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+         GuestRip, Record, [](FEXCore::Context::ExitFunctionLinkData* Record) { DirectBlockDelinker(Record, false); }, lk);
+     }
+ 
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(CallerAddress)).store(BranchInst, std::memory_order::relaxed);
++    std::atomic_ref<uint32_t>(*FEX_CODE_RW(reinterpret_cast<uint32_t*>(CallerAddress))).store(BranchInst, std::memory_order::relaxed);
+     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(CallerAddress), 4);
+   } else {
+     // This case is common between calls and jumps as the thunk callsite can be left untouched.
+-    std::atomic_ref<uint64_t>(Record->HostCode).store(HostCode, std::memory_order::seq_cst);
+-#ifdef ARCHITECTURE_arm64
++    // Through a pointer: GCC (devkitA64) won't bind a reference to a packed field; same code as before.
++    std::atomic_ref<uint64_t>(*FEX_CODE_RW(reinterpret_cast<uint64_t*>(&Record->HostCode))).store(HostCode, std::memory_order::seq_cst);
++#if defined(__SWITCH__)
++    // Record lives in JIT memory: publish the new pointer to the rx view.
++    ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(&Record->HostCode), sizeof(uint64_t));
++#elif defined(ARCHITECTURE_arm64)
+     // Make memory write visible to other threads reading the same location
+     asm volatile("dc cvau, %0; dsb ish" : : "r"(Record->HostCode) :);
+ #endif
+@@ -637,7 +647,7 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     uint32_t LdrInst = 0;
+     ARMEmitter::Emitter LdrEmit(reinterpret_cast<uint8_t*>(&LdrInst), 4);
+     LdrEmit.ldr(TMP1, reinterpret_cast<uint64_t>(&Record->HostCode) - JumpThunkStartAddress);
+-    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(JumpThunkStartAddress)).store(LdrInst, std::memory_order::relaxed);
++    std::atomic_ref<uint32_t>(*FEX_CODE_RW(reinterpret_cast<uint32_t*>(JumpThunkStartAddress))).store(LdrInst, std::memory_order::relaxed);
+     ARMEmitter::Emitter::ClearICache(reinterpret_cast<void*>(JumpThunkStartAddress), 4);
+ 
+     Thread->LookupCache->AddBlockLink(GuestRip, Record, IndirectBlockDelinker, lk);
+@@ -657,6 +667,7 @@ Arm64JITCore::Arm64JITCore(FEXCore::Context::ContextImpl* ctx, FEXCore::Core::In
+   , HostSupportsRPRES {ctx->HostFeatures.SupportsRPRES != 0}
+   , HostSupportsAFP {ctx->HostFeatures.SupportsAFP != 0}
+   , GuestMemBase {ctx->GuestMemoryBase != 0}
++  , GuestPageTable {ctx->GuestPageTable != nullptr}
+   , CTX {ctx}
+   , TempCodeBufferAllocator(ctx->CPUBackendAllocator, 0) {
+ 
+@@ -857,7 +868,7 @@ CodeBuffer::CodeBufferAllocation Arm64JITCore::AllocateCodeBufferInSharedCache(s
+                                                                                                "doesn't match up!\n");
+   // Bring CodeBuffer up to date
+   if (auto Prev = CheckCodeBufferUpdate()) {
+-    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    Allocator::VirtualDontNeed(ThreadState->CallRetStackBase, CTX->CallRetStackBytes());
+     auto lk = ThreadState->LookupCache->AcquireWriteLock();
+     ThreadState->LookupCache->ChangeGuestToHostMapping(*Prev, *CurrentCodeBuffer->LookupCache, lk);
+   }
+@@ -1025,6 +1036,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ 
+       default: Op_Unhandled(IROp, CodeNode); break;
+       }
++#ifdef __SWITCH__
++      // Horizon: no guard-page fault to catch an overflowing temp buffer. Check after every op
++      // (an op stays well inside the spare page past UsableBufferRange) and restart bigger.
++      if (GetCursorOffset() > UsableBufferRange) {
++        FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::NeedsLargerJITSpace));
++      }
++#endif
+     }
+ 
+     DebugData->Subblocks.push_back({static_cast<uint32_t>(BlockStartHostCode - CodeData.BlockBegin),
+@@ -1130,6 +1148,11 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ 
+   // Beginning of emission is guaranteed to be offset zero. So the code data size is just the current cursor offset.
+   CodeData.Size = GetCursorOffset();
++#ifdef __SWITCH__
++  if (CodeData.Size > UsableBufferRange) {
++    FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::NeedsLargerJITSpace));
++  }
++#endif
+ 
+   // Finalize and write block tail data
+   JITBlockTail.Size = CodeData.Size;
+@@ -1161,12 +1184,17 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+ 
+     // Copy over CodeBuffer contents
+-    memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
++    memcpy(FEX_CODE_RW(AllocatedInfo.BufferAllocationOffset), TempCodeBuffer, CodeData.Size);
+   }
+ 
+   TempCodeBufferAllocator.DelayedDisownBuffer();
+ 
++#ifdef __SWITCH__
++  // Publish the whole block: header, code and the tail data (link records, literals) that code reads.
++  ClearICache(CodeData.BlockBegin, CodeData.Size);
++#else
+   ClearICache(CodeBegin, CodeOnlySize);
++#endif
+ 
+ #ifdef VIXL_DISASSEMBLER
+   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {
+@@ -1206,7 +1234,7 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+ 
+   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+-  memcpy(Dest, HostBytes.data(), HostBytes.size());
++  memcpy(FEX_CODE_RW(Dest), HostBytes.data(), HostBytes.size());
+   ClearICache(Dest, HostBytes.size());
+ 
+   CPUBackend::CompiledCode Result;
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 6127a9f..19079e8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -71,6 +71,8 @@ private:
+   const bool HostSupportsAFP {};
+   // haku: guest memory base (see Context::SetGuestMemoryBase).
+   const bool GuestMemBase {};
++  // SW2XBOX: REG_MEMBASE is a software page table (Context::SetGuestPageTable).
++  const bool GuestPageTable {};
+ 
+   struct RestartOptions {
+     enum class Control : uint64_t {
+@@ -337,17 +339,66 @@ private:
+   ARMEmitter::Register GuestHostAddr(ARMEmitter::Register Addr) {
+ #ifndef ARCHITECTURE_arm64ec
+     if (HasGuestMemBase()) {
+-      add(ARMEmitter::Size::i64Bit, REG_MEMADDR, REG_MEMBASE, Addr, ARMEmitter::ExtendedType::UXTW, 0);
++      GuestHostAddrTo(REG_MEMADDR, Addr);
+       return REG_MEMADDR;
+     }
+ #endif
+     return Addr;
+   }
+ 
++  // SW2XBOX: Dst = table[Addr >> 12] + zext32(Addr). Dst may equal Addr. An entry with bit
++  // 63 set calls the slow-path stub instead; its handler emulates the load/store that follows
++  // the add (or a MemCpy/MemSet descriptor) and resumes after it, or stops the guest.
++  void PageTableLookupTo(ARMEmitter::Register Dst, ARMEmitter::Register Addr) {
++    const auto Idx = Dst == Addr ? REG_MEMADDR : Dst;
++    if (Dst == Addr && Dst == REG_MEMADDR) {
++      LOGMAN_MSG_A_FMT("PageTableLookupTo: Dst == Addr == REG_MEMADDR");
++    }
++    ubfx(ARMEmitter::Size::i64Bit, Idx, Addr, 12, 20);
++    ldr(Idx.X(), REG_MEMBASE, Idx.X(), ARMEmitter::ExtendedType::LSL_64, 3);
++    ARMEmitter::ForwardLabel Fast;
++    (void)tbz(Idx, 63, &Fast);
++    str(Addr.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, SlowMemAddr));
++    ldr(Idx.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSlowMemStub));
++    blr(Idx);
++    (void)Bind(&Fast);
++    add(ARMEmitter::Size::i64Bit, Dst, Idx, Addr, ARMEmitter::ExtendedType::UXTW, 0);
++  }
++
++  // SW2XBOX: page-table mode only. r30 is not allocated there: it holds Base + Offset
++  // (32-bit wrap) so that the translated page is the one the access is in.
++  static constexpr ARMEmitter::Register REG_PTADDR = ARMEmitter::Reg::r30;
++  ARMEmitter::Register PTHostAddrOffset(ARMEmitter::Register Base, int64_t Offset) {
++    if (Offset == 0) {
++      GuestHostAddrTo(REG_MEMADDR, Base);
++      return REG_MEMADDR;
++    }
++    if (Offset > 0 && Offset < 4096) {
++      add(ARMEmitter::Size::i32Bit, REG_PTADDR, Base, Offset);
++    } else if (Offset < 0 && Offset > -4096) {
++      sub(ARMEmitter::Size::i32Bit, REG_PTADDR, Base, -Offset);
++    } else {
++      LoadConstant(ARMEmitter::Size::i32Bit, REG_PTADDR, static_cast<uint32_t>(Offset));
++      add(ARMEmitter::Size::i32Bit, REG_PTADDR, Base, REG_PTADDR);
++    }
++    PageTableLookupTo(REG_MEMADDR, REG_PTADDR);
++    return REG_MEMADDR;
++  }
++  ARMEmitter::Register PTHostAddrRegOffset(ARMEmitter::Register Base, ARMEmitter::Register Offset, ARMEmitter::ExtendedType Ext, uint32_t Shift) {
++    // Only the low 32 bits are used by the lookup.
++    add(ARMEmitter::Size::i64Bit, REG_PTADDR, Base, Offset, Ext, Shift);
++    PageTableLookupTo(REG_MEMADDR, REG_PTADDR);
++    return REG_MEMADDR;
++  }
++
+   // Like GuestHostAddr, into Dst (for ops that need two host addresses at once).
+   void GuestHostAddrTo(ARMEmitter::Register Dst, ARMEmitter::Register Addr) {
+ #ifndef ARCHITECTURE_arm64ec
+     if (HasGuestMemBase()) {
++      if (GuestPageTable) {
++        PageTableLookupTo(Dst, Addr);
++        return;
++      }
+       add(ARMEmitter::Size::i64Bit, Dst, REG_MEMBASE, Addr, ARMEmitter::ExtendedType::UXTW, 0);
+       return;
+     }
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 118a5b3..bcf4018 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -587,6 +587,19 @@ DEF_OP(ContextClear) {
+ ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
+   IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
+ #ifndef ARCHITECTURE_arm64ec
++  if (GuestPageTable) {
++    uint64_t Const;
++    if (Offset.IsInvalid()) {
++      return ARMEmitter::ExtendedMemOperand(GuestHostAddr(Base).X(), ARMEmitter::IndexType::OFFSET, 0);
++    } else if (IsInlineConstant(Offset, &Const)) {
++      return ARMEmitter::ExtendedMemOperand(PTHostAddrOffset(Base, static_cast<int64_t>(Const)).X(), ARMEmitter::IndexType::OFFSET, 0);
++    }
++    const auto Ext = OffsetType == IR::MemOffsetType::SXTW ? ARMEmitter::ExtendedType::SXTW :
++                     OffsetType == IR::MemOffsetType::UXTW ? ARMEmitter::ExtendedType::UXTW :
++                                                              ARMEmitter::ExtendedType::SXTX;
++    return ARMEmitter::ExtendedMemOperand(PTHostAddrRegOffset(Base, GetReg(Offset), Ext, FEXCore::ilog2(OffsetScale)).X(),
++                                          ARMEmitter::IndexType::OFFSET, 0);
++  }
+   if (HasGuestMemBase()) {
+     if (Offset.IsInvalid()) {
+       // [base, wAddr, uxtw]: no extra instruction.
+@@ -623,6 +636,11 @@ ARMEmitter::ExtendedMemOperand Arm64JITCore::GenerateMemOperand(
+ 
+ ARMEmitter::Register Arm64JITCore::ApplyMemOperand(IR::OpSize AccessSize, ARMEmitter::Register Base, ARMEmitter::Register Tmp,
+                                                    IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
++  if (GuestPageTable && !Offset.IsInvalid()) {
++    const auto Mem = GenerateMemOperand(AccessSize, Base, Offset, OffsetType, OffsetScale);
++    (void)Mem;
++    return REG_MEMADDR;
++  }
+   Base = GuestHostAddr(Base);
+   if (Offset.IsInvalid()) {
+     return Base;
+@@ -777,15 +795,16 @@ DEF_OP(LoadMemHost) {
+ 
+ DEF_OP(LoadMemPair) {
+   const auto Op = IROp->C<IR::IROp_LoadMemPair>();
+-  const auto Addr = GuestHostAddr(GetReg(Op->Addr));
++  const auto Addr = GuestPageTable ? PTHostAddrOffset(GetReg(Op->Addr), Op->Offset) : GuestHostAddr(GetReg(Op->Addr));
++  const int32_t PairOffset = GuestPageTable ? 0 : Op->Offset;
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     const auto Dst1 = GetReg(Op->OutValue1);
+     const auto Dst2 = GetReg(Op->OutValue2);
+ 
+     switch (IROp->Size) {
+-    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.W(), Dst2.W(), Addr, Op->Offset); break;
+-    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.X(), Dst2.X(), Addr, Op->Offset); break;
++    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.W(), Dst2.W(), Addr, PairOffset); break;
++    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.X(), Dst2.X(), Addr, PairOffset); break;
+     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
+     }
+   } else {
+@@ -793,9 +812,9 @@ DEF_OP(LoadMemPair) {
+     const auto Dst2 = GetVReg(Op->OutValue2);
+ 
+     switch (IROp->Size) {
+-    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), Addr, Op->Offset); break;
+-    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), Addr, Op->Offset); break;
+-    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, Op->Offset); break;
++    case IR::OpSize::i32Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.S(), Dst2.S(), Addr, PairOffset); break;
++    case IR::OpSize::i64Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.D(), Dst2.D(), Addr, PairOffset); break;
++    case IR::OpSize::i128Bit: ldp<ARMEmitter::IndexType::OFFSET>(Dst1.Q(), Dst2.Q(), Addr, PairOffset); break;
+     default: LOGMAN_MSG_A_FMT("Unhandled LoadMemPair size: {}", IROp->Size); break;
+     }
+   }
+@@ -1538,7 +1557,8 @@ DEF_OP(Push) {
+       Src = TMP1;
+     }
+     sub(ARMEmitter::Size::i32Bit, Dst, AddrSrc, ValueSize);
+-    const auto Mem = ARMEmitter::ExtendedMemOperand(REG_MEMBASE, Dst.X(), ARMEmitter::ExtendedType::UXTW, 0);
++    const auto Mem = GuestPageTable ? ARMEmitter::ExtendedMemOperand(GuestHostAddr(Dst).X(), ARMEmitter::IndexType::OFFSET, 0) :
++                                      ARMEmitter::ExtendedMemOperand(REG_MEMBASE, Dst.X(), ARMEmitter::ExtendedType::UXTW, 0);
+     switch (ValueSize) {
+     case 1: strb(Src, Mem); break;
+     case 2: strh(Src, Mem); break;
+@@ -1670,7 +1690,8 @@ DEF_OP(Pop) {
+   LOGMAN_THROW_A_FMT(Dst != Addr, "Invalid");
+ 
+   if (HasGuestMemBase()) {
+-    const auto Mem = ARMEmitter::ExtendedMemOperand(REG_MEMBASE, Addr.X(), ARMEmitter::ExtendedType::UXTW, 0);
++    const auto Mem = GuestPageTable ? ARMEmitter::ExtendedMemOperand(GuestHostAddr(Addr).X(), ARMEmitter::IndexType::OFFSET, 0) :
++                                      ARMEmitter::ExtendedMemOperand(REG_MEMBASE, Addr.X(), ARMEmitter::ExtendedType::UXTW, 0);
+     switch (Size) {
+     case 1: ldrb(Dst, Mem); break;
+     case 2: ldrh(Dst, Mem); break;
+@@ -1864,14 +1885,15 @@ DEF_OP(LoadMemX87SVEOptPredicate) {
+ DEF_OP(StoreMemPair) {
+   const auto Op = IROp->C<IR::IROp_StoreMemPair>();
+   const auto OpSize = IROp->Size;
+-  const auto Addr = GuestHostAddr(GetReg(Op->Addr));
++  const auto Addr = GuestPageTable ? PTHostAddrOffset(GetReg(Op->Addr), Op->Offset) : GuestHostAddr(GetReg(Op->Addr));
++  const int32_t PairOffset = GuestPageTable ? 0 : Op->Offset;
+ 
+   if (Op->Class == IR::RegClass::GPR) {
+     const auto Src1 = GetZeroableReg(Op->Value1);
+     const auto Src2 = GetZeroableReg(Op->Value2);
+     switch (OpSize) {
+-    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), Addr, Op->Offset); break;
+-    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), Addr, Op->Offset); break;
++    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), Addr, PairOffset); break;
++    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), Addr, PairOffset); break;
+     default: LOGMAN_MSG_A_FMT("Unhandled StoreMem size: {}", OpSize); break;
+     }
+   } else {
+@@ -1879,9 +1901,9 @@ DEF_OP(StoreMemPair) {
+     const auto Src2 = GetVReg(Op->Value2);
+ 
+     switch (OpSize) {
+-    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.S(), Src2.S(), Addr, Op->Offset); break;
+-    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.D(), Src2.D(), Addr, Op->Offset); break;
+-    case IR::OpSize::i128Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.Q(), Src2.Q(), Addr, Op->Offset); break;
++    case IR::OpSize::i32Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.S(), Src2.S(), Addr, PairOffset); break;
++    case IR::OpSize::i64Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.D(), Src2.D(), Addr, PairOffset); break;
++    case IR::OpSize::i128Bit: stp<ARMEmitter::IndexType::OFFSET>(Src1.Q(), Src2.Q(), Addr, PairOffset); break;
+     default: LOGMAN_MSG_A_FMT("Unhandled StoreMemPair size: {}", OpSize); break;
+     }
+   }
+@@ -1987,6 +2009,20 @@ DEF_OP(MemSet) {
+   //
+   // Counter is decremented regardless.
+ 
++  if (GuestPageTable) {
++    // SW2XBOX: pages need not be contiguous in host memory: the slow-path handler does it.
++    const uint32_t Kind = 2 | (FEXCore::ilog2(Size) << 4) | (DirectionIsInline ? 0x40 : 0) |
++                          (DirectionIsInline && static_cast<int64_t>(DirectionConstant) < 0 ? 0x80 : 0) |
++                          (Op->Prefix.IsInvalid() ? 0 : 0x100);
++    const uint32_t PrefixIdx = Op->Prefix.IsInvalid() ? 31 : GetReg(Op->Prefix).Idx();
++    ldr(REG_PTADDR.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSlowMemStub));
++    blr(REG_PTADDR);
++    udf(Kind);
++    udf(MemReg.Idx() | (Value.Idx() << 5) | (Length.Idx() << 10));
++    udf((DirectionIsInline ? 31 : DirectionReg.Idx()) | (Dst.Idx() << 5) | (PrefixIdx << 10));
++    return;
++  }
++
+   ARMEmitter::ForwardLabel BackwardImpl {};
+   ARMEmitter::ForwardLabel Done {};
+ 
+@@ -2231,6 +2267,18 @@ DEF_OP(MemCpy) {
+   //
+   // Counter is decremented regardless.
+ 
++  if (GuestPageTable) {
++    // SW2XBOX: see MemSet.
++    const uint32_t Kind = 1 | (FEXCore::ilog2(Size) << 4) | (DirectionIsInline ? 0x40 : 0) |
++                          (DirectionIsInline && static_cast<int64_t>(DirectionConstant) < 0 ? 0x80 : 0);
++    ldr(REG_PTADDR.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.GuestSlowMemStub));
++    blr(REG_PTADDR);
++    udf(Kind);
++    udf(MemRegDest.Idx() | (MemRegSrc.Idx() << 5) | (Length.Idx() << 10));
++    udf((DirectionIsInline ? 31 : DirectionReg.Idx()) | (Dst0.Idx() << 5) | (Dst1.Idx() << 10));
++    return;
++  }
++
+   ARMEmitter::ForwardLabel BackwardImpl {};
+   ARMEmitter::ForwardLabel Done {};
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+index 6e8df95..1da8cc8 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp
+@@ -5,7 +5,7 @@ tags: backend|arm64
+ $end_info$
+ */
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__SWITCH__)
+ #include <syscall.h>
+ #endif
+ 
+@@ -239,6 +239,12 @@ DEF_OP(ProcessorID) {
+     // If on Windows and TPIDRRO isn't supported (like in wine), then this is a programming error.
+     ERROR_AND_DIE_FMT("Unsupported");
+   }
++#elif defined(__SWITCH__)
++  else {
++    // Horizon: no getcpu syscall to call from JIT code. Report CPU 0, node 0.
++    // TODO(horizon): could call a host helper that wraps svcGetCurrentProcessorNumber.
++    LoadConstant(ARMEmitter::Size::i64Bit, GetReg(Node), 0);
++  }
+ #else
+   // We always need to spill x8 since we can't know if it is live at this SSA location
+   uint32_t SpillMask = 1U << 8;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 391d485..e99cc06 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -463,9 +463,17 @@ private:
+   // Start with 8k entries in L1 to give 128KB of L1 cache to each thread.
+   // Max out at 1 million entries to give each thread 16MB of L1 cache maximum.
+   constexpr static size_t MIN_L1_ENTRIES = 8 * 1024;        // Must be a power of 2
++#ifdef __SWITCH__
++  // Horizon: no overcommit, every byte below is committed up front (per lookup cache).
++  // L1 tops out at 128k entries (2 MiB); block backing at 32 MiB (512 guest code pages,
++  // 64 KiB each). Running out clears the caches, as upstream.
++  constexpr static size_t MAX_L1_ENTRIES = 128 * 1024; // Must be a power of 2
++  constexpr static size_t CODE_SIZE = 32 * 1024 * 1024;
++#else
+   constexpr static size_t MAX_L1_ENTRIES = 1 * 1024 * 1024; // Must be a power of 2
+ 
+   constexpr static size_t CODE_SIZE = 128 * 1024 * 1024;
++#endif
+   constexpr static size_t SIZE_PER_PAGE = FEXCore::Utils::FEX_PAGE_SIZE * sizeof(LookupCacheEntry);
+   constexpr static size_t MAX_L1_SIZE = MAX_L1_ENTRIES * sizeof(LookupCacheEntry);
+ 
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index 22f83a1..be69837 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -10,18 +10,31 @@
+ #ifndef _WIN32
+ #include <FEXCore/Utils/PrctlUtils.h>
+ #endif
++#ifdef __SWITCH__
++#include "Interface/Core/HorizonCodeBuffer.h"
++#endif
+ 
+ namespace FEXCore::CPU {
+ // haku: 64 MiB from the start. Outgrowing the buffer clears every block and
+ // compiles them again (Conker filled 16 MiB in its first level: a 177 ms
+ // frame); a guest's code fits well under it, and untouched pages cost nothing.
++#ifdef __SWITCH__
++// SW2XBOX: 32 MiB of jitCreate memory to start; outgrowing it doubles, as upstream.
++static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 32;
++#else
+ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 64;
++#endif
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
++#ifdef __SWITCH__
++  // FEX addresses code by its rx view; writes go through HorizonCodeRW / the emitter's write delta.
++  Ptr = static_cast<uint8_t*>(HorizonAllocCodeBuffer(Size).rx);
++#else
+   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
++#endif
+   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+ 
+   // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
+@@ -45,7 +58,11 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+ }
+ 
+ CodeBuffer::~CodeBuffer() {
++#ifdef __SWITCH__
++  HorizonFreeCodeBuffer(Ptr, AllocatedSize);
++#else
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
++#endif
+ }
+ 
+ SharedCodeBufferManager::SharedCodeBufferManager() {
+diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
+index 18495ce..2be3a27 100644
+--- a/FEXCore/Source/Utils/Allocator.cpp
++++ b/FEXCore/Source/Utils/Allocator.cpp
+@@ -21,7 +21,9 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <fcntl.h>
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++#include <FEXCore/Utils/HorizonMem.h>
++#elif !defined(_WIN32)
+ #include <sys/mman.h>
+ #include <sys/user.h>
+ #endif
+@@ -34,7 +36,44 @@ std::pmr::memory_resource* get_default_resource() {
+ } // namespace fextl::pmr
+ 
+ namespace FEXCore::Allocator {
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++// Horizon: no 64-bit guest allocator, no /proc/self/maps, no VA stealing.
++// FEXCore's mmap/munmap hooks stay on the heap-backed HorizonMem.h versions.
++MMAP_Hook mmap {::mmap};
++MUNMAP_Hook munmap {::munmap};
++
++void VirtualName(const char*, void*, size_t) {}
++
++void SetupHooks(size_t PageSize) {
++  InitializeAllocator(PageSize);
++}
++
++void ClearHooks() {}
++
++FEX_DEFAULT_VISIBILITY size_t GetHostVABits() {
++  // Horizon 64-bit applications get a 39-bit address space.
++  return 39;
++}
++
++fextl::vector<MemoryRegion> CollectMemoryGaps(uintptr_t, uintptr_t, int) {
++  return {};
++}
++
++fextl::vector<MemoryRegion> StealMemoryRegion(uintptr_t, uintptr_t) {
++  return {};
++}
++
++fextl::vector<MemoryRegion> Setup48BitAllocatorIfExists(size_t) {
++  return {};
++}
++
++void ReclaimMemoryRegion(const fextl::vector<MemoryRegion>&) {}
++
++void LockBeforeFork(FEXCore::Core::InternalThreadState*) {}
++
++void UnlockAfterFork(FEXCore::Core::InternalThreadState*, bool) {}
++
++#elif !defined(_WIN32)
+ MMAP_Hook mmap {::mmap};
+ MUNMAP_Hook munmap {::munmap};
+ 
+diff --git a/FEXCore/Source/Utils/AllocatorHooks.cpp b/FEXCore/Source/Utils/AllocatorHooks.cpp
+index e85f09a..327bef5 100644
+--- a/FEXCore/Source/Utils/AllocatorHooks.cpp
++++ b/FEXCore/Source/Utils/AllocatorHooks.cpp
+@@ -3,7 +3,9 @@
+ 
+ #ifdef ENABLE_FEX_ALLOCATOR
+ #include <rpmalloc/rpmalloc.h>
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++#include <FEXCore/Utils/HorizonMem.h> // prctl stub comes from PrctlUtils.h
++#elif !defined(_WIN32)
+ #include <sys/prctl.h>
+ #include <sys/mman.h>
+ #else
+diff --git a/FEXCore/Source/Utils/FileLoading.cpp b/FEXCore/Source/Utils/FileLoading.cpp
+index d6a569b..feb6377 100644
+--- a/FEXCore/Source/Utils/FileLoading.cpp
++++ b/FEXCore/Source/Utils/FileLoading.cpp
+@@ -8,11 +8,17 @@
+ #include <sys/stat.h>
+ #include <span>
+ #include <unistd.h>
++#ifdef __SWITCH__
++#include <FEXCore/Utils/HorizonFile.h>
++#endif
+ #ifdef _WIN32
+ #include <fstream>
+ #endif
+ 
+ namespace FEXCore::FileLoading {
++#ifdef __SWITCH__
++using FEXCore::HorizonFile::pread;
++#endif
+ 
+ #ifndef _WIN32
+ template<typename T>
+diff --git a/FEXCore/Source/Utils/FileUtils.cpp b/FEXCore/Source/Utils/FileUtils.cpp
+index 179a30d..9edfcc4 100644
+--- a/FEXCore/Source/Utils/FileUtils.cpp
++++ b/FEXCore/Source/Utils/FileUtils.cpp
+@@ -31,7 +31,55 @@ extern "C" NTSTATUS RtlUnicodeToUTF8N(OUT PCHAR UTF8StringDestination, IN ULONG
+ #endif
+ 
+ namespace FEXCore::FileUtils {
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++// Horizon: no getdents64/openat. Plain opendir/readdir through newlib's devoptab.
++FEX_DEFAULT_VISIBILITY bool RecursiveRemoveDirectory(const fextl::string& Directory) {
++  DIR* Dir = opendir(Directory.c_str());
++  if (!Dir) {
++    return errno == ENOENT;
++  }
++  bool Result = true;
++  while (struct dirent* Entry = readdir(Dir)) {
++    std::string_view Name = Entry->d_name;
++    if (Name == "." || Name == "..") {
++      continue;
++    }
++    fextl::string Path = fextl::fmt::format("{}/{}", Directory, Name);
++    if (Entry->d_type == DT_DIR) {
++      if (!RecursiveRemoveDirectory(Path)) {
++        Result = false;
++        break;
++      }
++    } else if (unlink(Path.c_str()) == -1 && errno != ENOENT) {
++      Result = false;
++      break;
++    }
++  }
++  closedir(Dir);
++  if (Result && rmdir(Directory.c_str()) == -1 && errno != ENOENT) {
++    Result = false;
++  }
++  return Result;
++}
++
++FEX_DEFAULT_VISIBILITY void WalkDirectory(std::string_view Directory,
++                                          fextl::move_only_function<void(std::string_view name, bool is_dir, const void* user_data)> Callback,
++                                          const void* user_data) {
++  DIR* Dir = opendir(fextl::string(Directory).c_str());
++  if (!Dir) {
++    return;
++  }
++  while (struct dirent* Entry = readdir(Dir)) {
++    std::string_view Name = Entry->d_name;
++    if (Name == "." || Name == "..") {
++      continue;
++    }
++    Callback(Name, Entry->d_type == DT_DIR, user_data);
++  }
++  closedir(Dir);
++}
++
++#elif !defined(_WIN32)
+ static inline bool unlinkat(int fd, const char* path, bool dir) {
+   if (::unlinkat(fd, path, dir ? AT_REMOVEDIR : 0) == -1) {
+     return errno == ENOENT;
+diff --git a/FEXCore/Source/Utils/HorizonAtomic16.cpp b/FEXCore/Source/Utils/HorizonAtomic16.cpp
+new file mode 100644
+index 0000000..e005e41
+--- /dev/null
++++ b/FEXCore/Source/Utils/HorizonAtomic16.cpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: MIT
++// Horizon (Switch / Switch 2): devkitA64 ships no libatomic, and GCC emits calls to
++// __atomic_load_16 / __atomic_compare_exchange_16 for 128-bit atomics. These use
++// LSE CASPAL (the Switch 2's Cortex-A78C has LSE), sequentially consistent for every
++// memory order. The asm labels avoid redeclaring GCC's builtins by name.
++#ifdef __SWITCH__
++#include <cstdint>
++#include <cstring>
++
++extern "C" unsigned __int128 FEXHorizonAtomicLoad16(const volatile void* Ptr, int) __asm__("__atomic_load_16");
++extern "C" bool FEXHorizonAtomicCompareExchange16(volatile void* Ptr, void* Expected, unsigned __int128 Desired, bool, int,
++                                                  int) __asm__("__atomic_compare_exchange_16");
++
++extern "C" __attribute__((used, visibility("default"))) unsigned __int128 FEXHorizonAtomicLoad16(const volatile void* Ptr, int) {
++  // CASP with compare == swap == 0 returns the current value and writes nothing new.
++  register uint64_t Lo asm("x4") = 0;
++  register uint64_t Hi asm("x5") = 0;
++  register uint64_t NewLo asm("x6") = 0;
++  register uint64_t NewHi asm("x7") = 0;
++  asm volatile("caspal x4, x5, x6, x7, [%[Ptr]]" : "+r"(Lo), "+r"(Hi) : "r"(NewLo), "r"(NewHi), [Ptr] "r"(Ptr) : "memory");
++  return (static_cast<unsigned __int128>(Hi) << 64) | Lo;
++}
++
++extern "C" __attribute__((used, visibility("default"))) bool
++FEXHorizonAtomicCompareExchange16(volatile void* Ptr, void* Expected, unsigned __int128 Desired, bool, int, int) {
++  uint64_t Exp[2];
++  memcpy(Exp, Expected, sizeof(Exp));
++  register uint64_t Lo asm("x4") = Exp[0];
++  register uint64_t Hi asm("x5") = Exp[1];
++  register uint64_t NewLo asm("x6") = static_cast<uint64_t>(Desired);
++  register uint64_t NewHi asm("x7") = static_cast<uint64_t>(Desired >> 64);
++  asm volatile("caspal x4, x5, x6, x7, [%[Ptr]]" : "+r"(Lo), "+r"(Hi) : "r"(NewLo), "r"(NewHi), [Ptr] "r"(Ptr) : "memory");
++  if (Lo == Exp[0] && Hi == Exp[1]) {
++    return true;
++  }
++  const uint64_t Seen[2] = {Lo, Hi};
++  memcpy(Expected, Seen, sizeof(Seen));
++  return false;
++}
++#endif
+diff --git a/FEXCore/Source/Utils/LongJump.cpp b/FEXCore/Source/Utils/LongJump.cpp
+index 4f3f3bd..8f73d9c 100644
+--- a/FEXCore/Source/Utils/LongJump.cpp
++++ b/FEXCore/Source/Utils/LongJump.cpp
+@@ -5,7 +5,58 @@
+ #include <cstring>
+ 
+ namespace FEXCore::UncheckedLongJump {
+-#if defined(ARCHITECTURE_arm64)
++#if defined(ARCHITECTURE_arm64) && defined(__SWITCH__)
++// Horizon/devkitA64 GCC ignores __attribute__((naked)) on AArch64, so the naked bodies below
++// would only work while GCC happens to emit no prologue. Define SetJump/LongJump in
++// file-scope assembly instead (same instructions, Itanium-mangled names of the declarations
++// in LongJump.h).
++__asm__(R"(
++  .section .text._ZN7FEXCore17UncheckedLongJump7SetJumpERNS0_7JumpBufE,"ax",%progbits
++  .globl _ZN7FEXCore17UncheckedLongJump7SetJumpERNS0_7JumpBufE
++  .type _ZN7FEXCore17UncheckedLongJump7SetJumpERNS0_7JumpBufE, %function
++  .p2align 2
++_ZN7FEXCore17UncheckedLongJump7SetJumpERNS0_7JumpBufE:
++  stp x19, x20, [x0, #( 0 * 8)]
++  stp x21, x22, [x0, #( 2 * 8)]
++  stp x23, x24, [x0, #( 4 * 8)]
++  stp x25, x26, [x0, #( 6 * 8)]
++  stp x27, x28, [x0, #( 8 * 8)]
++  stp x29, x30, [x0, #(10 * 8)]
++  stp d8,   d9, [x0, #(12 * 8)]
++  stp d10, d11, [x0, #(14 * 8)]
++  stp d12, d13, [x0, #(16 * 8)]
++  stp d14, d15, [x0, #(18 * 8)]
++  mov x1, sp
++  str x1,  [x0, #(20 * 8)]
++  mov x0, #0
++  ret
++  .size _ZN7FEXCore17UncheckedLongJump7SetJumpERNS0_7JumpBufE, . - _ZN7FEXCore17UncheckedLongJump7SetJumpERNS0_7JumpBufE
++
++  .section .text._ZN7FEXCore17UncheckedLongJump8LongJumpERKNS0_7JumpBufEm,"ax",%progbits
++  .globl _ZN7FEXCore17UncheckedLongJump8LongJumpERKNS0_7JumpBufEm
++  .type _ZN7FEXCore17UncheckedLongJump8LongJumpERKNS0_7JumpBufEm, %function
++  .p2align 2
++_ZN7FEXCore17UncheckedLongJump8LongJumpERKNS0_7JumpBufEm:
++  ldp x19, x20, [x0, #( 0 * 8)]
++  ldp x21, x22, [x0, #( 2 * 8)]
++  ldp x23, x24, [x0, #( 4 * 8)]
++  ldp x25, x26, [x0, #( 6 * 8)]
++  ldp x27, x28, [x0, #( 8 * 8)]
++  ldp x29, x30, [x0, #(10 * 8)]
++  ldp d8,   d9, [x0, #(12 * 8)]
++  ldp d10, d11, [x0, #(14 * 8)]
++  ldp d12, d13, [x0, #(16 * 8)]
++  ldp d14, d15, [x0, #(18 * 8)]
++  ldr x0,  [x0, #(20 * 8)]
++  mov sp, x0
++  mov x0, x1
++  ret
++  .size _ZN7FEXCore17UncheckedLongJump8LongJumpERKNS0_7JumpBufEm, . - _ZN7FEXCore17UncheckedLongJump8LongJumpERKNS0_7JumpBufEm
++  .text
++)");
++#endif
++
++#if defined(ARCHITECTURE_arm64) && !defined(__SWITCH__)
+ #ifdef __arm64ec__
+ #pragma clang diagnostic ignored "-Winline-asm"
+ #endif
+@@ -65,6 +116,9 @@ FEX_DEFAULT_VISIBILITY FEX_NAKED void LongJump(const JumpBuf& Buffer, uint64_t V
+                    : "memory");
+ }
+ 
++#endif
++
++#if defined(ARCHITECTURE_arm64)
+ FEX_DEFAULT_VISIBILITY void ManuallyLoadJumpBuf(const JumpBuf& Buffer, uint64_t Value, uint64_t* GPRs, __uint128_t* FPRs, uint64_t* PC) {
+   // First 12 values are registers [x19,x30].
+   memcpy(&GPRs[19], &Buffer.Registers[0], sizeof(uint64_t) * 12);
+@@ -85,7 +139,7 @@ FEX_DEFAULT_VISIBILITY void ManuallyLoadJumpBuf(const JumpBuf& Buffer, uint64_t
+   *PC = GPRs[30];
+ }
+ 
+-#else
++#elif !defined(ARCHITECTURE_arm64)
+ [[nodiscard]]
+ FEX_DEFAULT_VISIBILITY FEX_NAKED uint64_t SetJump(JumpBuf& Buffer) {
+   __asm volatile(R"(
+diff --git a/FEXCore/Source/Utils/Profiler.cpp b/FEXCore/Source/Utils/Profiler.cpp
+index 67fe0ca..c8847fa 100644
+--- a/FEXCore/Source/Utils/Profiler.cpp
++++ b/FEXCore/Source/Utils/Profiler.cpp
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include <cstdint>
+ #include <fcntl.h>
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__SWITCH__)
+ #include <linux/magic.h>
+ #include <sys/stat.h>
+ #include <sys/vfs.h>
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 77ae5ca..dd16a4b 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -184,6 +184,26 @@ public:
+    */
+   FEX_DEFAULT_VISIBILITY virtual void SetGuestMemoryBase(uint64_t Base) = 0;
+   FEX_DEFAULT_VISIBILITY virtual uint64_t GetGuestMemoryBase() const = 0;
++  /** SW2XBOX: software page table for 32-bit guests on hosts that can't alias memory or take page
++   * faults (Switch 2 under kaiHEN). Table is 1 << 20 uint64_t entries, one per 4 KiB guest page:
++   * host address of the page minus the guest page's address, so host = entry + guest address. An
++   * entry with bit 63 set has no fast path. Needs SetGuestMemoryBase too (any non-zero value).
++   * Set before InitCore. */
++  FEX_DEFAULT_VISIBILITY virtual void SetGuestPageTable(const uint64_t* Table) = 0;
++
++  /** SW2XBOX: what an access to a bit-63 page does. The JIT saves every host register
++   * (Regs: x0-x30, NZCV, then v0-v31 as 16-byte pairs at Regs + 32) and calls Handler with
++   * the frame (CpuStateFrame*, its SlowMemAddr holding the guest address) and the host PC
++   * after the call. Handler emulates the access in Regs and returns the host PC to resume
++   * at, or 0 to leave the dispatcher (ExecuteThread returns) with the guest state spilled.
++   * Required with a page table. Set before InitCore. */
++  using GuestSlowMemHandlerFn = uint64_t (*)(void* Opaque, void* Frame, uint64_t* Regs, uint64_t HostPC);
++  FEX_DEFAULT_VISIBILITY virtual void SetGuestSlowMemHandler(GuestSlowMemHandlerFn Handler, void* Opaque) = 0;
++
++  /** SW2XBOX: the call-return stack is a ring of 1 << SizeLog2 bytes instead of relying on
++   * guard pages. The embedder allocates 2 << SizeLog2 bytes aligned to 4 << SizeLog2 and
++   * points State.callret_sp inside [base + size, base + 2 * size). Set before InitCore. */
++  FEX_DEFAULT_VISIBILITY virtual void SetCallRetRing(uint32_t SizeLog2) = 0;
+ 
+   /**
+    * @brief haku: system mode, for a guest that runs in ring 0.
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index c48883d..a8ac824 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -337,6 +337,8 @@ struct FallbackABIInfo {
+ struct JITPointers {
+ 
+   // Process specific
++  // SW2XBOX: the page table's slow-path stub (Dispatcher), 0 without a page table.
++  uint64_t GuestSlowMemStub {};
+   uint64_t PrintValue {};
+   uint64_t PrintVectorValue {};
+   uint64_t PrintMsgValue {};
+@@ -486,6 +488,12 @@ struct CpuStateFrame {
+    */
+   uint64_t CycleCounterOffset {};
+ 
++  /**
++   * @brief SW2XBOX: guest address of the access that took the page table's slow path
++   * (bit 63 entry), stored by the JIT before it calls Pointers.GuestSlowMemStub.
++   */
++  uint64_t SlowMemAddr {};
++
+   uint32_t SignalHandlerRefCounter {};
+ 
+   struct alignas(8) SynchronousFaultDataStruct {
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index c4cadf4..212ad5c 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -4,7 +4,11 @@
+ #include <FEXCore/Utils/EnumOperators.h>
+ #include <FEXCore/Utils/LogManager.h>
+ 
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++#include <stdlib.h>
++#include <malloc.h>
++#include <FEXCore/Utils/HorizonMem.h>
++#elif !defined(_WIN32)
+ #include <stdlib.h>
+ #include <malloc.h>
+ #include <sys/mman.h>
+diff --git a/FEXCore/include/FEXCore/Utils/File.h b/FEXCore/include/FEXCore/Utils/File.h
+index f33ae7b..24b9db4 100644
+--- a/FEXCore/include/FEXCore/Utils/File.h
++++ b/FEXCore/include/FEXCore/Utils/File.h
+@@ -14,6 +14,9 @@
+ #include <unistd.h>
+ #include <sys/file.h>
+ #include <sys/stat.h>
++#ifdef __SWITCH__
++#include <FEXCore/Utils/HorizonFile.h>
++#endif
+ #else
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+@@ -21,6 +24,11 @@
+ #endif
+ 
+ namespace FEXCore::File {
++#ifdef __SWITCH__
++using FEXCore::HorizonFile::flock;
++using FEXCore::HorizonFile::pread;
++using FEXCore::HorizonFile::pwrite;
++#endif
+ enum class FileModes : uint32_t {
+   READ = (1U << 0),
+   WRITE = (1U << 1),
+diff --git a/FEXCore/include/FEXCore/Utils/HorizonFile.h b/FEXCore/include/FEXCore/Utils/HorizonFile.h
+new file mode 100644
+index 0000000..42f2c9f
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/HorizonFile.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: MIT
++// Horizon (Switch / Switch 2): newlib declares pread, pwrite and flock, but libnx
++// doesn't implement them. Pull these in with using-declarations inside a FEXCore
++// namespace so unqualified calls there find them first.
++#pragma once
++#ifdef __SWITCH__
++#include <sys/types.h>
++#include <unistd.h>
++
++namespace FEXCore::HorizonFile {
++// One process, so advisory locks always succeed.
++static inline int flock(int, int) {
++  return 0;
++}
++
++// Through lseek; the file offset is restored afterwards. Not atomic with respect
++// to other threads using the same fd.
++static inline ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
++  off_t Old = ::lseek(fd, 0, SEEK_CUR);
++  if (Old < 0 || ::lseek(fd, offset, SEEK_SET) < 0) {
++    return -1;
++  }
++  ssize_t Result = ::read(fd, buf, count);
++  ::lseek(fd, Old, SEEK_SET);
++  return Result;
++}
++
++static inline ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
++  off_t Old = ::lseek(fd, 0, SEEK_CUR);
++  if (Old < 0 || ::lseek(fd, offset, SEEK_SET) < 0) {
++    return -1;
++  }
++  ssize_t Result = ::write(fd, buf, count);
++  ::lseek(fd, Old, SEEK_SET);
++  return Result;
++}
++} // namespace FEXCore::HorizonFile
++#endif
+diff --git a/FEXCore/include/FEXCore/Utils/HorizonMem.h b/FEXCore/include/FEXCore/Utils/HorizonMem.h
+new file mode 100644
+index 0000000..01052cd
+--- /dev/null
++++ b/FEXCore/include/FEXCore/Utils/HorizonMem.h
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: MIT
++// Horizon (Switch / Switch 2) stand-in for <sys/mman.h>.
++//
++// Horizon has no mmap. Every anonymous mapping FEXCore asks for becomes a
++// page-aligned, zeroed heap block from newlib's allocator. That holds for data
++// only: memory from here is never executable. JIT code buffers go through
++// HorizonAllocCodeBuffer() (FEXCore/Source/Interface/Core/HorizonCodeBuffer.h).
++//
++// Limits, all checked:
++//  - Only MAP_PRIVATE|MAP_ANONYMOUS with fd == -1. MAP_FIXED and file mappings fail
++//    with MAP_FAILED (errno ENOTSUP); the address hint is ignored.
++//  - munmap() must get the exact pointer mmap() returned: it frees the whole block.
++//    Partial unmaps are not supported.
++//  - mprotect() changes nothing and reports success (heap memory stays RW).
++//  - madvise(MADV_DONTNEED) zeroes the range, as Linux does for anonymous memory;
++//    other advice is ignored.
++#pragma once
++#ifdef __SWITCH__
++
++#include <errno.h>
++#include <malloc.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++
++#define PROT_NONE 0x0
++#define PROT_READ 0x1
++#define PROT_WRITE 0x2
++#define PROT_EXEC 0x4
++
++#define MAP_SHARED 0x01
++#define MAP_PRIVATE 0x02
++#define MAP_FIXED 0x10
++#define MAP_ANONYMOUS 0x20
++#define MAP_ANON MAP_ANONYMOUS
++#define MAP_NORESERVE 0x4000
++#define MAP_POPULATE 0x8000
++#define MAP_FIXED_NOREPLACE 0x100000
++#define MAP_FAILED ((void*)-1)
++
++#define MADV_NORMAL 0
++#define MADV_RANDOM 1
++#define MADV_SEQUENTIAL 2
++#define MADV_WILLNEED 3
++#define MADV_DONTNEED 4
++#define MADV_FREE 8
++#define MADV_HUGEPAGE 14
++#define MADV_NOHUGEPAGE 15
++
++#define HORIZON_MEM_PAGE_SIZE 0x1000
++
++static inline void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
++  (void)addr;
++  (void)prot;
++  (void)offset;
++  if (length == 0 || fd != -1 || !(flags & MAP_ANONYMOUS) || (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_SHARED))) {
++    errno = (length == 0) ? EINVAL : ENOTSUP;
++    return MAP_FAILED;
++  }
++  size_t Size = (length + HORIZON_MEM_PAGE_SIZE - 1) & ~(size_t)(HORIZON_MEM_PAGE_SIZE - 1);
++  void* Ptr = memalign(HORIZON_MEM_PAGE_SIZE, Size);
++  if (!Ptr) {
++    errno = ENOMEM;
++    return MAP_FAILED;
++  }
++  memset(Ptr, 0, Size);
++  return Ptr;
++}
++
++static inline int munmap(void* addr, size_t length) {
++  (void)length;
++  free(addr);
++  return 0;
++}
++
++static inline int mprotect(void* addr, size_t length, int prot) {
++  (void)addr;
++  (void)length;
++  (void)prot;
++  return 0;
++}
++
++static inline int madvise(void* addr, size_t length, int advice) {
++  if (advice == MADV_DONTNEED) {
++    memset(addr, 0, length);
++  }
++  return 0;
++}
++
++#endif
+diff --git a/FEXCore/include/FEXCore/Utils/PrctlUtils.h b/FEXCore/include/FEXCore/Utils/PrctlUtils.h
+index f0211fc..212875b 100644
+--- a/FEXCore/include/FEXCore/Utils/PrctlUtils.h
++++ b/FEXCore/include/FEXCore/Utils/PrctlUtils.h
+@@ -3,7 +3,17 @@
+ 
+ #ifndef _WIN32
+ 
++#ifdef __SWITCH__
++// Horizon has no prctl. Every request fails with EINVAL, which callers already
++// handle (they treat it as an old kernel without the feature).
++#include <errno.h>
++static inline int prctl(int, ...) {
++  errno = EINVAL;
++  return -1;
++}
++#else
+ #include <sys/prctl.h>
++#endif
+ 
+ #ifndef PR_SET_VMA
+ #define PR_SET_VMA 0x53564d41
+diff --git a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+index 9616a6e..d856be1 100644
+--- a/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
++++ b/FEXCore/include/FEXCore/Utils/SignalScopeGuards.h
+@@ -8,14 +8,18 @@
+ #include <mutex>
+ #include <optional>
+ #include <signal.h>
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__SWITCH__)
+ #include <sys/syscall.h>
+ #endif
++#ifdef __SWITCH__
++#include <shared_mutex>
++#endif
+ #include <unistd.h>
+ #include <variant>
+ 
+ namespace FEXCore {
+-#ifndef _WIN32
++// Horizon: no fork() and no POSIX signals, so it takes the WIN32 dummy implementations below.
++#if !defined(_WIN32) && !defined(__SWITCH__)
+ // Replacement for std::mutexes to deal with unlocking issues in the face of Linux fork() semantics.
+ //
+ // A fork() only clones the parent's calling thread. Other threads are silently dropped, which permanently leaves any mutexes owned by them locked.
+@@ -233,18 +237,18 @@ static auto GuardSignalDeferringSectionWithFallback(MutexType& mutex, FEXCore::C
+ 
+ #else
+ 
+-// Dummy implementations as Windows doesn't support forking or async signals.
++// Dummy implementations as Windows (and Horizon) don't support forking or async signals.
+ class ForkableUniqueMutex final : public std::mutex {
+ public:
+   void StealAndDropActiveLocks() {
+-    LogMan::Msg::AFmt("{} is unsupported on WIN32 builds!", __func__);
++    LogMan::Msg::AFmt("{} is unsupported on WIN32/Horizon builds!", __func__);
+   }
+ };
+ 
+ class ForkableSharedMutex final : public std::shared_mutex {
+ public:
+   void StealAndDropActiveLocks() {
+-    LogMan::Msg::AFmt("{} is unsupported on WIN32 builds!", __func__);
++    LogMan::Msg::AFmt("{} is unsupported on WIN32/Horizon builds!", __func__);
+   }
+ };
+ 
+diff --git a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+index bf1bd2b..ae96f51 100644
+--- a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
++++ b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
+@@ -4,7 +4,9 @@
+ #include <cstdint>
+ #include <limits.h>
+ 
+-#if !defined(_WIN32)
++#if defined(__SWITCH__)
++#include <unistd.h>
++#elif !defined(_WIN32)
+ #include <linux/futex.h> /* Definition of FUTEX_* constants */
+ #include <sys/syscall.h> /* Definition of SYS_* constants */
+ #include <unistd.h>
+@@ -271,7 +273,25 @@ public:
+ 
+ private:
+ 
+-#if !defined(_WIN32)
++#if defined(__SWITCH__)
++  // Horizon: no futex syscall. C++20 atomic wait/notify instead. It has no wake bit-sets,
++  // so every wake is notify_all; waiters already re-check the state after waking.
++  void FutexWaitForWriteAvailable(uint32_t Expected) {
++    std::atomic_ref<uint32_t>(Futex).wait(Expected, std::memory_order_acquire);
++  }
++
++  void FutexWaitForReadAvailable(uint32_t Expected) {
++    std::atomic_ref<uint32_t>(Futex).wait(Expected, std::memory_order_acquire);
++  }
++
++  void FutexWakeWriter() {
++    std::atomic_ref<uint32_t>(Futex).notify_all();
++  }
++
++  void FutexWakeReaders() {
++    std::atomic_ref<uint32_t>(Futex).notify_all();
++  }
++#elif !defined(_WIN32)
+   void FutexWaitForWriteAvailable(uint32_t Expected) {
+     ::syscall(SYS_futex, &Futex, FUTEX_PRIVATE_FLAG | FUTEX_WAIT_BITSET, Expected, nullptr, nullptr, FUTEX_BITSET_WAIT_WRITERS);
+   }
+diff --git a/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h b/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h
+index b00cc58..3cf12b5 100644
+--- a/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h
++++ b/FEXHeaderUtils/FEXHeaderUtils/Filesystem.h
+@@ -9,7 +9,9 @@
+ #include <fcntl.h>
+ #include <memory_resource>
+ #include <string_view>
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++#include <limits.h> // PATH_MAX
++#elif !defined(_WIN32)
+ #include <linux/limits.h>
+ #include <sys/sendfile.h>
+ #else
+@@ -210,6 +212,17 @@ inline bool CopyFile(const fextl::string& From, const fextl::string& To, CopyOpt
+       return false;
+     }
+ 
++#ifdef __SWITCH__
++    // Horizon: no fchmod or sendfile; copy through a buffer.
++    bool Result = true;
++    char Buffer[4096];
++    for (ssize_t Read; (Read = read(SourceFD, Buffer, sizeof(Buffer))) != 0;) {
++      if (Read < 0 || write(DestinationFD, Buffer, Read) != Read) {
++        Result = false;
++        break;
++      }
++    }
++#else
+     // Set the destination permissions to the original source permissions.
+     if (fchmod(DestinationFD, buf.st_mode) != 0) {
+       close(DestinationFD);
+@@ -217,6 +230,7 @@ inline bool CopyFile(const fextl::string& From, const fextl::string& To, CopyOpt
+       return false;
+     }
+     bool Result = sendfile(DestinationFD, SourceFD, nullptr, buf.st_size) == buf.st_size;
++#endif
+     close(DestinationFD);
+     close(SourceFD);
+     return Result;
+diff --git a/FEXHeaderUtils/FEXHeaderUtils/Syscalls.h b/FEXHeaderUtils/FEXHeaderUtils/Syscalls.h
+index dae3d3b..b305930 100644
+--- a/FEXHeaderUtils/FEXHeaderUtils/Syscalls.h
++++ b/FEXHeaderUtils/FEXHeaderUtils/Syscalls.h
+@@ -7,7 +7,13 @@
+ #include <sched.h>
+ #include <signal.h>
+ #include <stdio.h>
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++#include <atomic>
++#include <errno.h>
++extern "C" {
++#include <switch/kernel/random.h> // randomGet
++}
++#elif !defined(_WIN32)
+ #include <syscall.h>
+ #else
+ #include <processthreadsapi.h>
+@@ -51,7 +57,52 @@ namespace FHU::Syscalls {
+ #define SYS_pidfd_open 434
+ #endif
+ 
+-#ifndef _WIN32
++#if defined(__SWITCH__)
++// Horizon: no Linux syscalls. Minimal stand-ins.
++inline int32_t getcpu(uint32_t* cpu, uint32_t* node) {
++  // TODO(horizon): svcGetCurrentProcessorNumber via a libnx wrapper if FEX ever needs the real core.
++  if (cpu) {
++    *cpu = 0;
++  }
++  if (node) {
++    *node = 0;
++  }
++  return 0;
++}
++
++// Unique, stable per-thread id (Horizon has no small integer TIDs through newlib).
++inline int32_t gettid() {
++  static std::atomic<int32_t> NextTID {1};
++  thread_local int32_t TID = NextTID.fetch_add(1, std::memory_order_relaxed);
++  return TID;
++}
++
++inline int32_t tgkill(pid_t tgid, pid_t tid, int sig) {
++  ERROR_AND_DIE_FMT("tgkill unsupported on Horizon");
++  return -1;
++}
++
++inline int32_t statx(int, const char*, int32_t, uint32_t, void*) {
++  errno = ENOSYS;
++  return -1;
++}
++
++inline int32_t renameat2(int, const char*, int, const char*, unsigned int) {
++  errno = ENOSYS;
++  return -1;
++}
++
++inline int32_t pidfd_open(pid_t, unsigned int) {
++  errno = ENOSYS;
++  return -1;
++}
++
++// libnx has no getentropy backend; randomGet is libnx's kernel-seeded ChaCha generator.
++inline ssize_t getrandom(void* buf, size_t buflen, unsigned int) {
++  randomGet(buf, buflen);
++  return static_cast<ssize_t>(buflen);
++}
++#elif !defined(_WIN32)
+ inline int32_t getcpu(uint32_t* cpu, uint32_t* node) {
+   // Third argument is unused
+ #if defined(HAS_SYSCALL_GETCPU) && HAS_SYSCALL_GETCPU

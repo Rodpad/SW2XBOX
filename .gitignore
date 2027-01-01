@@ -1,0 +1,12 @@
+third_party/
+build*/
+ss_dev.h
+*.elf
+*.nro
+*.nacp
+*.nso
+*.map
+*.log
+.DS_Store
+build-fexcore
+run*.txt
